@@ -18,8 +18,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import Newsticker as N
-from Newsticker import (
+from distillwire import engine as N
+from distillwire.engine import (
     AmbientForecasterTicker,
     BroadcastItem,
     ConditionalHttpCache,
