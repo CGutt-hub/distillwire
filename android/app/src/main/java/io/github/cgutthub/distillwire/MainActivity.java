@@ -1,7 +1,10 @@
 package io.github.cgutthub.distillwire;
 
 import android.app.Activity;
+import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.WindowInsets;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -33,7 +36,25 @@ public class MainActivity extends Activity {
         settings.setDomStorageEnabled(true);
         webView.setWebViewClient(new WebViewClient());
         webView.addJavascriptInterface(new Bridge(), "Android");
+        // Android 15 (targetSdk 35) erzwingt Edge-to-Edge: Inhalt würde sonst
+        // unter Status-/Navigationsleiste rutschen und den Titel verdecken.
+        // System-Bar-Insets als Padding auf die WebView anwenden.
+        webView.setBackgroundColor(Color.rgb(0x0f, 0x0f, 0x0f));
+        webView.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                android.graphics.Insets bars =
+                        insets.getInsets(WindowInsets.Type.systemBars());
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            } else {
+                view.setPadding(insets.getSystemWindowInsetLeft(),
+                        insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(),
+                        insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
         setContentView(webView);
+        webView.requestApplyInsets();
         webView.loadUrl("file:///android_asset/index.html");
     }
 
