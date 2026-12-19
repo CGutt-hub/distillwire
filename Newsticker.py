@@ -1,21 +1,26 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import stat
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from collections import Counter
+from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from email.utils import parsedate_to_datetime
 from html import unescape
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -37,6 +42,16 @@ DEFAULT_RSS_FEEDS: List[str] = [
 
 ROUTE_MODES: Tuple[str, ...] = ("auto", "rf_and_web", "web_only", "rf_only")
 
+# Source weights: curated/configured feeds start at the default weight,
+# auto-discovered feeds start on probation until a human trusts them more.
+DEFAULT_SOURCE_WEIGHT = 0.75
+PROBATION_SOURCE_WEIGHT = 0.35
+
+# Fetcher hardening limits.
+MAX_FETCH_BYTES = 2 * 1024 * 1024
+MAX_REDIRECTS = 5
+USER_AGENT = "distillwire/0.2 (+https://github.com/CGutt-hub/distillwire)"
+
 
 def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
@@ -56,8 +71,21 @@ def _logit(p: float) -> float:
 
 
 def _tokenize(text: str) -> Counter:
-    words = re.findall(r"[a-z0-9]{2,}", text.lower())
+    # Unicode-aware: umlauts and other non-ASCII letters stay inside tokens
+    # ("München" -> "münchen", not "nchen").
+    words = re.findall(r"[^\W_]{2,}", text.lower(), flags=re.UNICODE)
     return Counter(words)
+
+
+def _contains_word(low_text: str, word: str) -> bool:
+    """Whole-word match, so "closed" does not fire inside other words."""
+    return re.search(rf"\b{re.escape(word)}\b", low_text, flags=re.UNICODE) is not None
+
+
+def _contains_stem(low_text: str, stem: str) -> bool:
+    """Word-initial stem match ("escalat" matches "escalation"/"escalating",
+    but "lift" does not match "airlift")."""
+    return re.search(rf"\b{re.escape(stem)}\w*", low_text, flags=re.UNICODE) is not None
 
 
 def _cosine_counter(a: Counter, b: Counter) -> float:
@@ -111,6 +139,27 @@ def _parse_iso_ts(raw_ts: Optional[str], fallback: Optional[datetime] = None) ->
         return base
 
 
+def _safe_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _str_list(value) -> List[str]:
+    """Coerce registry JSON into a list of strings.
+
+    A bare string is one entry, not an iterable of characters.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    return [str(v).strip() for v in value if str(v).strip()]
+
+
 def normalize_route_mode(mode: Optional[str]) -> str:
     if not mode:
         return "auto"
@@ -131,21 +180,136 @@ def normalize_route_mode(mode: Optional[str]) -> str:
     return mapping.get(m, "auto")
 
 
-def default_http_fetch(url: str, timeout_sec: float = 6.0) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "AmbientForecasterTicker/1.0 (+https://example.local)",
-            "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html, */*",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=max(1.0, float(timeout_sec))) as resp:
-        raw = resp.read()
-        encoding = resp.headers.get_content_charset() or "utf-8"
+def _validate_public_url(
+    url: str,
+    resolver: Optional[Callable] = None,
+) -> urllib.parse.ParseResult:
+    """Reject anything that is not a public http(s) URL.
+
+    Auto-discovery feeds arbitrary URLs into the fetcher, so this is the
+    SSRF / local-file boundary: only http/https, no embedded credentials,
+    and every resolved address must be globally routable (no loopback,
+    private, link-local, reserved, multicast or unspecified targets).
+    Note: DNS is resolved here and again by urllib, so a hostile resolver
+    could still rebind between check and connect (TOCTOU); pinning the
+    validated IP would be needed to close that fully.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"refusing non-http(s) URL: {url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError(f"refusing URL with embedded credentials: {url!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"URL has no host: {url!r}")
+    if host.lower() in ("localhost",) or host.lower().endswith(".local"):
+        raise ValueError(f"refusing local host: {host!r}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    resolve = resolver or socket.getaddrinfo
+    try:
+        infos = resolve(host, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError) as exc:
+        raise ValueError(f"cannot resolve host {host!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"cannot resolve host {host!r}")
+    for info in infos:
+        sockaddr = info[4]
+        ip = ipaddress.ip_address(sockaddr[0])
+        if not ip.is_global:
+            raise ValueError(f"refusing non-public address {ip} for host {host!r}")
+    return parsed
+
+
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every redirect target; cap the redirect chain."""
+
+    max_redirections = MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url(req: urllib.request.Request, timeout_sec: float):
+    opener = urllib.request.build_opener(_ValidatingRedirectHandler())
+    return opener.open(req, timeout=max(1.0, float(timeout_sec)))
+
+
+def _read_limited(resp, max_bytes: int = MAX_FETCH_BYTES) -> bytes:
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"response exceeds {max_bytes} byte limit")
+    return raw
+
+
+def _decode_body(raw: bytes, headers) -> str:
+    encoding = None
+    if headers is not None:
         try:
-            return raw.decode(encoding, errors="replace")
-        except LookupError:
-            return raw.decode("utf-8", errors="replace")
+            encoding = headers.get_content_charset()
+        except Exception:
+            encoding = None
+    try:
+        return raw.decode(encoding or "utf-8", errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def default_http_fetch(
+    url: str,
+    timeout_sec: float = 6.0,
+    extra_headers: Optional[Dict[str, str]] = None,
+    max_bytes: int = MAX_FETCH_BYTES,
+) -> str:
+    _validate_public_url(url)
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html, */*",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
+    with _open_url(req, timeout_sec) as resp:
+        return _decode_body(_read_limited(resp, max_bytes), resp.headers)
+
+
+class ConditionalHttpCache:
+    """ETag / Last-Modified cache so polling unchanged feeds costs a 304.
+
+    Thread-safe. ``fetch`` returns the body, serving the cached copy when
+    the origin answers 304 Not Modified.
+    """
+
+    def __init__(self, max_bytes: int = MAX_FETCH_BYTES) -> None:
+        self._lock = threading.Lock()
+        self._entries: Dict[str, Tuple[Optional[str], Optional[str], str]] = {}
+        self._max_bytes = max_bytes
+
+    def fetch(self, url: str, timeout_sec: float = 6.0) -> str:
+        _validate_public_url(url)
+        with self._lock:
+            etag, last_modified, cached_body = self._entries.get(url, (None, None, None))
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html, */*",
+        }
+        if etag:
+            headers["If-None-Match"] = etag
+        if last_modified:
+            headers["If-Modified-Since"] = last_modified
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with _open_url(req, timeout_sec) as resp:
+                body = _decode_body(_read_limited(resp, self._max_bytes), resp.headers)
+                new_etag = resp.headers.get("ETag") if resp.headers else None
+                new_lm = resp.headers.get("Last-Modified") if resp.headers else None
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304 and cached_body is not None:
+                return cached_body
+            raise
+        with self._lock:
+            self._entries[url] = (new_etag, new_lm, body)
+        return body
 
 
 @dataclass
@@ -163,29 +327,45 @@ def default_claim_parser(text: str) -> ParsedClaim:
     excerpt = clean if len(clean) <= 180 else clean[:177].rstrip() + "..."
     low = clean.lower()
 
-    if any(w in low for w in ("confirmed", "official", "verified", "declared", "signed", "closed")):
-        certainty = "confirmed"
-        cert_mult = 1.00
-    elif any(w in low for w in ("rumor", "unconfirmed", "speculation", "alleged", "unverified", "may ")):
+    # Hedging wins over confirmation language: "officials say sanctions may
+    # be lifted" is speculative, not confirmed. Bare "signed"/"closed" are
+    # not confirmation markers (a shop closing is not a confirmed event).
+    hedge_words = (
+        "may", "might", "could", "rumor", "rumour", "unconfirmed",
+        "speculation", "alleged", "allegedly", "unverified", "possibly",
+        "gerücht", "unbestätigt", "möglicherweise", "angeblich",
+    )
+    confirmed_words = (
+        "confirmed", "official", "officially", "verified", "declared",
+        "bestätigt", "offiziell", "verifiziert",
+    )
+    if any(_contains_word(low, w) for w in hedge_words):
         certainty = "speculative"
         cert_mult = 0.55
+    elif any(_contains_word(low, w) for w in confirmed_words):
+        certainty = "confirmed"
+        cert_mult = 1.00
     else:
         certainty = "reported"
         cert_mult = 0.85
 
-    pos_tokens = (
+    pos_stems = (
         "escalat", "surge", "outage", "strike", "attack", "closure", "blockade",
         "sanction", "emergency", "alert", "shortage", "spike", "warning", "suspend",
         "halt", "evacuat", "mobiliz", "conflict", "breach", "disrupt",
+        "eskalation", "angriff", "blockade", "notstand", "warnung", "ausfall",
     )
-    neg_tokens = (
+    neg_stems = (
         "ceasefire", "reopen", "restored", "resolved", "agreement", "de-escalat",
         "deescalat", "lift", "normal", "calm", "truce", "withdrew", "stabiliz",
+        "waffenstillstand", "wiedereröffnet", "einigung", "beruhig",
     )
-    pos_hits = sum(1 for t in pos_tokens if t in low)
-    neg_hits = sum(1 for t in neg_tokens if t in low)
+    pos_hits = sum(1 for t in pos_stems if _contains_stem(low, t))
+    neg_hits = sum(1 for t in neg_stems if _contains_stem(low, t))
     if pos_hits == 0 and neg_hits == 0:
-        directional_hint = 0.18
+        # No directional evidence means no directional push. A neutral
+        # headline must not nudge the escalation probability upward.
+        directional_hint = 0.0
     else:
         directional_hint = _clamp((pos_hits - neg_hits) * 0.45, -1.0, 1.0)
 
@@ -238,7 +418,7 @@ class InterestProfile:
     def _effective_terms(self) -> Set[str]:
         if self.focus_terms:
             return {t.lower().strip() for t in self.focus_terms if t.strip()}
-        words = re.findall(r"[a-z0-9]{4,}", self.prompt.lower())
+        words = re.findall(r"[^\W_]{4,}", self.prompt.lower(), flags=re.UNICODE)
         generic = {"world", "news", "developments", "consequential", "with", "from", "that", "this"}
         return {w for w in words if w not in generic}
 
@@ -354,6 +534,14 @@ class BroadcastItem:
     transcription_confidence: float = 0.90
     metadata: dict = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # Normalize once at the boundary: naive timestamps are read as UTC,
+        # aware ones are converted. Downstream code never mixes the two.
+        if self.timestamp.tzinfo is None:
+            self.timestamp = self.timestamp.replace(tzinfo=timezone.utc)
+        else:
+            self.timestamp = self.timestamp.astimezone(timezone.utc)
+
 
 @dataclass
 class StoredEvidence:
@@ -429,6 +617,9 @@ class DataSourceConfig:
     teletext_web_url: str = ""
     rss_feed_urls: List[str] = field(default_factory=lambda: list(DEFAULT_RSS_FEEDS))
     frequency_endpoints: List[str] = field(default_factory=list)
+    # Per-URL source weight overrides. Auto-discovered feeds are entered
+    # here at PROBATION_SOURCE_WEIGHT; absent URLs use the default weight.
+    source_weights: Dict[str, float] = field(default_factory=dict)
     request_timeout_sec: float = 6.0
     local_rf_reader: Optional[Callable[[], Iterable[BroadcastItem]]] = None
     frequency_scanner: Optional[Callable[[List[str]], Iterable[BroadcastItem]]] = None
@@ -447,17 +638,27 @@ class DataSourceConfig:
             "teletext_web_url": self.teletext_web_url,
             "rss_feed_urls": list(self.rss_feed_urls),
             "frequency_endpoints": list(self.frequency_endpoints),
+            "source_weights": dict(self.source_weights),
             "request_timeout_sec": self.request_timeout_sec,
         }
 
+    def weight_for(self, url: str, default: float = DEFAULT_SOURCE_WEIGHT) -> float:
+        return _clamp(_safe_float(self.source_weights.get(url), default), 0.05, 0.95)
+
     @classmethod
     def from_dict(cls, data: dict) -> "DataSourceConfig":
+        if not isinstance(data, dict):
+            data = {}
         rss_raw = data.get("rss_feed_urls")
-        if rss_raw is None:
-            rss_list = list(DEFAULT_RSS_FEEDS)
-        else:
-            rss_list = [str(u).strip() for u in rss_raw if str(u).strip()]
-        freq_list = [str(f).strip() for f in data.get("frequency_endpoints", []) if str(f).strip()]
+        rss_list = list(DEFAULT_RSS_FEEDS) if rss_raw is None else _str_list(rss_raw)
+        freq_list = _str_list(data.get("frequency_endpoints", []))
+        weights_raw = data.get("source_weights")
+        weights: Dict[str, float] = {}
+        if isinstance(weights_raw, dict):
+            for key, val in weights_raw.items():
+                url_key = str(key).strip()
+                if url_key:
+                    weights[url_key] = _clamp(_safe_float(val, DEFAULT_SOURCE_WEIGHT), 0.05, 0.95)
         return cls(
             mode=normalize_route_mode(data.get("mode", "auto")),
             enable_radio=bool(data.get("enable_radio", False)),
@@ -470,7 +671,8 @@ class DataSourceConfig:
             teletext_web_url=str(data.get("teletext_web_url", "")),
             rss_feed_urls=rss_list,
             frequency_endpoints=freq_list,
-            request_timeout_sec=max(1.0, float(data.get("request_timeout_sec", 6.0))),
+            source_weights=weights,
+            request_timeout_sec=max(1.0, _safe_float(data.get("request_timeout_sec", 6.0), 6.0)),
         )
 
 
@@ -510,8 +712,10 @@ class DiscoveredSourceCandidate:
 class SourceRegistryState:
     config: DataSourceConfig = field(default_factory=DataSourceConfig)
     wizard_completed: bool = True
-    auto_crawl_enabled: bool = True
-    auto_approve_discovered: bool = True
+    # Discovery and auto-approval are opt-in: a fresh registry must not
+    # start scraping search engines or trusting unknown feeds by itself.
+    auto_crawl_enabled: bool = False
+    auto_approve_discovered: bool = False
     crawl_interval_sec: float = 900.0
     search_queries: List[str] = field(default_factory=lambda: list(DEFAULT_SEARCH_QUERIES))
     index_urls: List[str] = field(default_factory=list)
@@ -535,27 +739,26 @@ class SourceRegistryState:
 
     @classmethod
     def from_dict(cls, data: dict) -> "SourceRegistryState":
+        if not isinstance(data, dict):
+            data = {}
         cfg_raw = data.get("config") or {}
         queries_raw = data.get("search_queries")
-        queries = (
-            [str(q).strip() for q in queries_raw if str(q).strip()]
-            if queries_raw is not None
-            else list(DEFAULT_SEARCH_QUERIES)
-        )
-        index_urls = [str(u).strip() for u in data.get("index_urls", []) if str(u).strip()]
+        queries = _str_list(queries_raw) if queries_raw is not None else list(DEFAULT_SEARCH_QUERIES)
+        index_urls = _str_list(data.get("index_urls", []))
+        cands_raw = data.get("candidates", [])
         cands = [
             DiscoveredSourceCandidate.from_dict(item)
-            for item in data.get("candidates", [])
+            for item in (cands_raw if isinstance(cands_raw, list) else [])
             if isinstance(item, dict) and str(item.get("url", "")).strip()
         ]
-        rej_urls = {str(u).strip() for u in data.get("rejected_urls", []) if str(u).strip()}
-        rej_doms = {str(d).strip().lower() for d in data.get("rejected_domains", []) if str(d).strip()}
+        rej_urls = set(_str_list(data.get("rejected_urls", [])))
+        rej_doms = {d.lower() for d in _str_list(data.get("rejected_domains", []))}
         return cls(
             config=DataSourceConfig.from_dict(cfg_raw),
             wizard_completed=bool(data.get("wizard_completed", True)),
-            auto_crawl_enabled=bool(data.get("auto_crawl_enabled", True)),
-            auto_approve_discovered=bool(data.get("auto_approve_discovered", True)),
-            crawl_interval_sec=max(30.0, float(data.get("crawl_interval_sec", 900.0))),
+            auto_crawl_enabled=bool(data.get("auto_crawl_enabled", False)),
+            auto_approve_discovered=bool(data.get("auto_approve_discovered", False)),
+            crawl_interval_sec=max(60.0, _safe_float(data.get("crawl_interval_sec", 900.0), 900.0)),
             search_queries=queries,
             index_urls=index_urls,
             candidates=cands,
@@ -655,34 +858,94 @@ def apply_candidate_approval(
             registry.rejected_urls.add(candidate.url)
 
 
-def _parse_feed_items(xml_or_html: str, source_url: str, now: datetime) -> List[Tuple[str, str]]:
-    """Returns list of (title, headline_text) from RSS/Atom XML or HTML fallback."""
-    out: List[Tuple[str, str]] = []
+@dataclass
+class FeedEntry:
+    title: str
+    text: str
+    link: str = ""
+    guid: str = ""
+    published: Optional[datetime] = None
+
+
+def _localname(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+
+def _child_text(el, names: Tuple[str, ...]) -> str:
+    for child in el:
+        if _localname(child.tag) in names:
+            return _strip_html("".join(child.itertext()) or "")
+    return ""
+
+
+def _child_link(el) -> str:
+    fallback = ""
+    for child in el:
+        if _localname(child.tag) != "link":
+            continue
+        href = (child.get("href") or "").strip()
+        if href:
+            rel = (child.get("rel") or "alternate").lower()
+            if rel == "alternate":
+                return href
+            fallback = fallback or href
+        elif child.text and child.text.strip():
+            return child.text.strip()
+    return fallback
+
+
+def _parse_feed_datetime(raw: str) -> Optional[datetime]:
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = parsedate_to_datetime(raw)  # RFC 822 pubDate
+    except (TypeError, ValueError):
+        dt = None
+    if dt is None:
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_feed_items(xml_or_html: str, source_url: str, now: datetime) -> List[FeedEntry]:
+    """Parse RSS/Atom items with link, GUID and publication time.
+
+    Falls back to HTML headlines. ``published`` stays None when the feed
+    carries no usable timestamp; callers then use the poll time.
+    """
+    out: List[FeedEntry] = []
     if not xml_or_html:
         return out
     domain = _extract_domain(source_url) or "feed"
 
     try:
         root = ET.fromstring(xml_or_html)
-        for item in root.findall(".//item"):
-            title_el = item.find("title")
-            desc_el = item.find("description")
-            title = _strip_html(title_el.text or "") if title_el is not None else ""
-            desc = _strip_html(desc_el.text or "") if desc_el is not None else ""
+        for item in root.iter():
+            if _localname(item.tag) not in ("item", "entry"):
+                continue
+            title = _child_text(item, ("title",))
+            desc = _child_text(item, ("description", "summary", "content"))
             combined = title if not desc or title.lower() in desc.lower() else f"{title} — {desc}"
-            if combined:
-                out.append((title or domain, combined[:320]))
-        if out:
-            return out
-
-        for entry in root.findall(".//{http://www.w3.org/2005/Atom}entry"):
-            title_el = entry.find("{http://www.w3.org/2005/Atom}title")
-            sum_el = entry.find("{http://www.w3.org/2005/Atom}summary")
-            title = _strip_html(title_el.text or "") if title_el is not None else ""
-            summ = _strip_html(sum_el.text or "") if sum_el is not None else ""
-            combined = title if not summ or title.lower() in summ.lower() else f"{title} — {summ}"
-            if combined:
-                out.append((title or domain, combined[:320]))
+            if not combined:
+                continue
+            guid = _child_text(item, ("guid", "id"))
+            published = _parse_feed_datetime(
+                _child_text(item, ("pubdate", "published", "updated", "date"))
+            )
+            out.append(
+                FeedEntry(
+                    title=title or domain,
+                    text=combined[:320],
+                    link=_child_link(item),
+                    guid=guid,
+                    published=published,
+                )
+            )
         if out:
             return out
     except ET.ParseError:
@@ -691,7 +954,7 @@ def _parse_feed_items(xml_or_html: str, source_url: str, now: datetime) -> List[
     for match in re.findall(r"<h[1-3][^>]*>(.*?)</h[1-3]>", xml_or_html, flags=re.S | re.I):
         headline = _strip_html(match)
         if len(headline) >= 12:
-            out.append((domain, headline[:280]))
+            out.append(FeedEntry(title=domain, text=headline[:280]))
     return out[:15]
 
 
@@ -703,6 +966,8 @@ def scrape_web_for_news_sources(
     rejected_domains: Set[str],
     fetcher: Callable[[str, float], str] = default_http_fetch,
     timeout_sec: float = 6.0,
+    query_delay_sec: float = 2.0,
+    max_queries: int = 8,
 ) -> List[DiscoveredSourceCandidate]:
     discovered: List[DiscoveredSourceCandidate] = []
     seen_here: Set[str] = set()
@@ -717,10 +982,12 @@ def scrape_web_for_news_sources(
     for feed_u in DEFAULT_RSS_FEEDS:
         candidate_urls.append((feed_u, "rss"))
 
-    for q in search_queries:
-        clean_q = q.strip()
-        if not clean_q:
-            continue
+    # Rate-limit discovery: cap the number of search queries per pass and
+    # pause between them instead of hammering the search endpoint.
+    queries = [q.strip() for q in search_queries if q.strip()][: max(0, int(max_queries))]
+    for qi, clean_q in enumerate(queries):
+        if qi > 0 and query_delay_sec > 0:
+            time.sleep(query_delay_sec)
         ddg_url = f"https://duckduckgo.com/html/?q={urllib.parse.quote_plus(clean_q)}"
         try:
             html_body = active_fetcher(ddg_url, timeout_sec)
@@ -751,8 +1018,8 @@ def scrape_web_for_news_sources(
                 body = active_fetcher(url, timeout_sec)
                 items = _parse_feed_items(body, url, datetime.now(timezone.utc))
                 if items:
-                    title = items[0][0] or title
-                    sample = items[0][1]
+                    title = items[0].title or title
+                    sample = items[0].text
                     stype = "rss"
                 elif stype == "index":
                     for link in re.findall(r'href=["\'](https?://[^"\']*(?:rss|xml|atom|feed)[^"\']*)["\']', body, flags=re.I):
@@ -790,24 +1057,109 @@ def scrape_web_for_news_sources(
 
 
 class SourceConnector:
-    def __init__(self, config: DataSourceConfig) -> None:
+    """Polls configured sources. Thread-safe: concurrent poll() calls are
+    serialized, feed fetches inside one poll run in parallel, failing
+    feeds back off exponentially, and unchanged feeds are served from an
+    ETag/Last-Modified cache when the default fetcher is used.
+
+    A custom ``http_fetcher`` must be safe to call from several threads.
+    """
+
+    def __init__(self, config: DataSourceConfig, max_fetch_workers: int = 8) -> None:
         self.config = config
         self.last_active_route: str = "standby"
-        self._seen_item_hashes: Set[str] = set()
+        self._poll_lock = threading.Lock()
+        self._seen_lock = threading.Lock()
+        # OrderedDict as FIFO set: trimming drops the oldest keys, not
+        # arbitrary ones.
+        self._seen_item_hashes: "OrderedDict[str, None]" = OrderedDict()
+        self._http_cache = ConditionalHttpCache()
+        self._failures: Dict[str, Tuple[int, float]] = {}  # url -> (count, next_try_monotonic)
+        self._max_fetch_workers = max(1, int(max_fetch_workers))
 
     def set_config(self, config: DataSourceConfig) -> None:
+        config.mode = normalize_route_mode(config.mode)
         self.config = config
-        self.config.mode = normalize_route_mode(self.config.mode)
 
-    def _dedup_key(self, channel: str, text: str) -> str:
-        digest = hashlib.sha256(f"{channel}|{text}".encode("utf-8", errors="ignore")).hexdigest()[:16]
-        return digest
+    def _dedup_key(self, channel: str, text: str, guid: str = "") -> str:
+        # A feed GUID identifies the item even if the headline is edited;
+        # without one, fall back to channel + text.
+        basis = f"guid|{channel}|{guid}" if guid else f"{channel}|{text}"
+        return hashlib.sha256(basis.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+    def _fetch(self, url: str, cfg: DataSourceConfig) -> str:
+        if cfg.http_fetcher is not None:
+            return cfg.http_fetcher(url, cfg.request_timeout_sec)
+        return self._http_cache.fetch(url, cfg.request_timeout_sec)
+
+    def _fetch_with_backoff(self, url: str, cfg: DataSourceConfig) -> Optional[str]:
+        now_mono = time.monotonic()
+        with self._seen_lock:
+            count, next_try = self._failures.get(url, (0, 0.0))
+        if now_mono < next_try:
+            return None  # still backing off; skip this feed quietly
+        try:
+            body = self._fetch(url, cfg)
+        except Exception:
+            count += 1
+            delay = min(900.0, 30.0 * (2 ** min(count - 1, 5)))
+            with self._seen_lock:
+                self._failures[url] = (count, time.monotonic() + delay)
+            return None
+        with self._seen_lock:
+            self._failures.pop(url, None)
+        return body
+
+    def _fetch_many(self, urls: List[str], cfg: DataSourceConfig) -> Dict[str, Optional[str]]:
+        unique = list(dict.fromkeys(urls))
+        if not unique:
+            return {}
+        if len(unique) == 1 or self._max_fetch_workers == 1:
+            return {u: self._fetch_with_backoff(u, cfg) for u in unique}
+        with ThreadPoolExecutor(max_workers=min(self._max_fetch_workers, len(unique))) as pool:
+            bodies = list(pool.map(lambda u: self._fetch_with_backoff(u, cfg), unique))
+        return dict(zip(unique, bodies))
+
+    @staticmethod
+    def _entry_to_item(
+        entry: FeedEntry,
+        url: str,
+        ts: datetime,
+        channel: str,
+        band: str,
+        source_weight: float,
+        confidence: float,
+        id_prefix: str,
+    ) -> BroadcastItem:
+        identity = entry.guid or entry.link or entry.text
+        return BroadcastItem(
+            item_id=f"{id_prefix}_{hashlib.md5(f'{url}:{identity}'.encode()).hexdigest()[:8]}",
+            channel=channel,
+            frequency_band=band,
+            source_weight=source_weight,
+            # Publication time when the feed provides one; old items must
+            # not look fresh. Poll time only as fallback.
+            timestamp=entry.published or ts,
+            text=entry.text,
+            transcription_confidence=confidence,
+            metadata={
+                "feed_url": url,
+                "link": entry.link,
+                "guid": entry.guid,
+                "published": entry.published.isoformat() if entry.published else None,
+            },
+        )
 
     def poll(self, now: Optional[datetime] = None) -> Tuple[List[BroadcastItem], str]:
+        with self._poll_lock:
+            return self._poll_locked(now=now)
+
+    def _poll_locked(self, now: Optional[datetime] = None) -> Tuple[List[BroadcastItem], str]:
         ts = now or datetime.now(timezone.utc)
-        cfg = self.config
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        cfg = self.config  # snapshot; set_config swaps the reference
         mode = normalize_route_mode(cfg.mode)
-        fetcher = cfg.http_fetcher or default_http_fetch
         items: List[BroadcastItem] = []
         active_routes: List[str] = []
 
@@ -818,81 +1170,86 @@ class SourceConnector:
             cfg.enable_rss or cfg.allow_web_fallback
         )
 
-        if allow_rf:
-            rf_items: List[BroadcastItem] = []
-            if cfg.local_rf_reader is not None:
-                try:
-                    for raw in cfg.local_rf_reader():
-                        rf_items.append(raw)
-                except Exception:
-                    pass
-            if cfg.frequency_scanner is not None and cfg.frequency_endpoints:
-                try:
-                    for raw in cfg.frequency_scanner(list(cfg.frequency_endpoints)):
-                        rf_items.append(raw)
-                except Exception:
-                    pass
-            for ep in cfg.frequency_endpoints:
-                if ep.startswith(("http://", "https://")):
-                    try:
-                        body = fetcher(ep, cfg.request_timeout_sec)
-                        for _, headline in _parse_feed_items(body, ep, ts)[:5]:
-                            rf_items.append(
-                                BroadcastItem(
-                                    item_id=f"rf_{hashlib.md5(headline.encode()).hexdigest()[:8]}",
-                                    channel=f"RF-{_extract_domain(ep) or 'Endpoint'}",
-                                    frequency_band="web-sdr",
-                                    source_weight=0.78,
-                                    timestamp=ts,
-                                    text=headline,
-                                    transcription_confidence=0.88,
-                                )
-                            )
-                    except Exception:
-                        continue
-            if rf_items:
-                items.extend(rf_items)
-                active_routes.append("rf_streams")
-
+        rf_endpoints = [
+            ep for ep in cfg.frequency_endpoints if ep.startswith(("http://", "https://"))
+        ] if allow_rf else []
+        feed_urls: List[str] = []
         if allow_web:
-            web_items: List[BroadcastItem] = []
             feed_urls = list(cfg.rss_feed_urls)
             if cfg.teletext_web_url:
                 feed_urls.append(cfg.teletext_web_url)
             if cfg.radio_stream_url and cfg.radio_stream_url.startswith(("http://", "https://")):
                 feed_urls.append(cfg.radio_stream_url)
 
-            for url in feed_urls:
-                try:
-                    body = fetcher(url, cfg.request_timeout_sec)
-                    parsed_entries = _parse_feed_items(body, url, ts)
-                    dom = _extract_domain(url) or "web"
-                    for _, headline in parsed_entries[:6]:
-                        web_items.append(
-                            BroadcastItem(
-                                item_id=f"web_{hashlib.md5(f'{url}:{headline}'.encode()).hexdigest()[:8]}",
-                                channel=dom,
-                                frequency_band="rss",
-                                source_weight=0.75,
-                                timestamp=ts,
-                                text=headline,
-                                transcription_confidence=0.95,
-                            )
-                        )
-                except Exception:
-                    continue
+        # One parallel fetch round for RF endpoints and web feeds alike;
+        # no lock of the engine is held while the network is in flight.
+        bodies = self._fetch_many(rf_endpoints + feed_urls, cfg)
 
+        if allow_rf:
+            rf_items: List[BroadcastItem] = []
+            if cfg.local_rf_reader is not None:
+                try:
+                    rf_items.extend(cfg.local_rf_reader())
+                except Exception:
+                    pass
+            if cfg.frequency_scanner is not None and cfg.frequency_endpoints:
+                try:
+                    rf_items.extend(cfg.frequency_scanner(list(cfg.frequency_endpoints)))
+                except Exception:
+                    pass
+            for ep in rf_endpoints:
+                body = bodies.get(ep)
+                if not body:
+                    continue
+                for entry in _parse_feed_items(body, ep, ts)[:5]:
+                    rf_items.append(
+                        self._entry_to_item(
+                            entry, ep, ts,
+                            channel=f"RF-{_extract_domain(ep) or 'Endpoint'}",
+                            band="web-sdr",
+                            source_weight=cfg.weight_for(ep, 0.78),
+                            confidence=0.88,
+                            id_prefix="rf",
+                        )
+                    )
+            if rf_items:
+                items.extend(rf_items)
+                active_routes.append("rf_streams")
+
+        if allow_web:
+            web_items: List[BroadcastItem] = []
+            for url in feed_urls:
+                body = bodies.get(url)
+                if not body:
+                    continue
+                dom = _extract_domain(url) or "web"
+                for entry in _parse_feed_items(body, url, ts)[:6]:
+                    web_items.append(
+                        self._entry_to_item(
+                            entry, url, ts,
+                            channel=dom,
+                            band="rss",
+                            # Discovered feeds carry a probation weight in
+                            # source_weights; curated feeds use the default.
+                            source_weight=cfg.weight_for(url),
+                            confidence=0.95,
+                            id_prefix="web",
+                        )
+                    )
             if web_items:
                 items.extend(web_items)
                 active_routes.append("web_streams")
 
         fresh_items: List[BroadcastItem] = []
-        for it in items:
-            key = self._dedup_key(it.channel, it.text)
-            if key not in self._seen_item_hashes:
-                self._seen_item_hashes.add(key)
-                if len(self._seen_item_hashes) > 4000:
-                    self._seen_item_hashes = set(list(self._seen_item_hashes)[-2000:])
+        with self._seen_lock:
+            for it in items:
+                guid = str(it.metadata.get("guid") or "") if it.metadata else ""
+                key = self._dedup_key(it.channel, it.text, guid)
+                if key in self._seen_item_hashes:
+                    continue
+                self._seen_item_hashes[key] = None
+                while len(self._seen_item_hashes) > 4000:
+                    self._seen_item_hashes.popitem(last=False)
                 fresh_items.append(it)
 
         if active_routes:
@@ -1063,6 +1420,7 @@ class AmbientForecasterTicker:
         surge_salience_threshold: float = 0.45,
         cooldown_sec: float = 60.0,
         step_gain: float = 0.80,
+        min_origins_for_alert: int = 2,
         interest_profile: Optional[InterestProfile] = None,
         source_config: Optional[DataSourceConfig] = None,
         registry_state: Optional[SourceRegistryState] = None,
@@ -1081,6 +1439,9 @@ class AmbientForecasterTicker:
         self.surge_salience_threshold = float(surge_salience_threshold)
         self.cooldown_sec = float(cooldown_sec)
         self.step_gain = float(step_gain)
+        # Repetition is not evidence: an alert needs at least this many
+        # independent origin channels. One loud source never alerts alone.
+        self.min_origins_for_alert = max(1, int(min_origins_for_alert))
         self.interest_profile = interest_profile or InterestProfile()
         self.shadow_mode = bool(shadow_mode)
         self.claim_parser = claim_parser or default_claim_parser
@@ -1190,8 +1551,10 @@ class AmbientForecasterTicker:
                 self.mark_warmup_complete()
 
     def poll_configured_sources(self, now: Optional[datetime] = None) -> Tuple[List[EvaluationResult], str]:
-        with self._state_lock:
-            raw_items, route = self.source_connector.poll(now=now)
+        # The network poll runs WITHOUT the state lock: a slow feed must
+        # not freeze ingest, settings, or the GUI. The connector serializes
+        # concurrent polls internally; ingest takes the lock per item.
+        raw_items, route = self.source_connector.poll(now=now)
         results: List[EvaluationResult] = []
         for item in raw_items:
             results.append(self.ingest(item))
@@ -1528,10 +1891,28 @@ class AmbientForecasterTicker:
                 if elapsed < self.cooldown_sec:
                     in_cooldown = True
 
+            # Corroboration gate: count independent origin *channels*
+            # (non-echo, meaningful weight). A single source — however
+            # loud, however often echoed — never alerts on its own.
+            origin_channels = {
+                ev.channel
+                for ev in cluster.evidence
+                if not ev.is_echo and ev.evidential_weight >= 0.15
+            }
+            corroborated = len(origin_channels) >= self.min_origins_for_alert
+            if not corroborated:
+                triggers.append("awaiting_corroboration")
+
+            # Future-dated items (beyond clock-skew tolerance) are stored
+            # but never alert; their salience windows would be fiction.
+            future_dated = item.timestamp > datetime.now(timezone.utc) + timedelta(minutes=5)
+            if future_dated and not warmup_mode:
+                triggers.append("future_dated")
+
             override_cooldown = (
                 "rapid_broadcast_surge" in triggers or "unexpected_development" in triggers
             )
-            meets_threshold = (
+            meets_threshold = corroborated and not future_dated and (
                 power_level >= self.power_alert_threshold
                 or "rapid_broadcast_surge" in triggers
                 or "unexpected_development" in triggers
