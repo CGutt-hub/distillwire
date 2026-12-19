@@ -1,0 +1,16 @@
+# Runtime state (created next to the app, not source)
+newsticker_registry.json
+newsticker_shadow.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/

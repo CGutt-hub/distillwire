@@ -9,8 +9,10 @@ Rather than ranking observations by engagement or conflating repetition with evi
 ## Key Capabilities
 
 - **Multi-Stream Acquisition & Auto-Discovery:** Polls configured RSS/Atom feeds, web/teletext/radio URLs, and RF/SDR callbacks or endpoints across route modes (`auto`, `rf_and_web`, `web_only`, `rf_only`), with automatic network/RF probing, background web/RSS crawling (`scrape_web_for_news_sources`), and domain/URL approval or blocklists persisted in JSON.
-- **Duplicate & Echo Suppression:** Detects redundant or echoed reports via lexical sequence similarity (`>= 0.72`) and token cosine similarity (`>= 0.78`), discounting echo evidential weight (`0.15x`) while preserving visibility in channel-spread metrics.
-- **Fermi Decomposition & Log-Odds Bayesian Updating:** Synthesizes initial forecast probabilities across weighted conditional Fermi drivers and optional reference-class base rates in log-odds space (`ForecastQuestion.compute_fermi_prior`), applying sequential log-odds updates with `step_gain = 0.55` and archiving probability snapshots.
+- **Corroboration Gate:** Alerts require at least `min_origins_for_alert = 2` independent origin *channels* (non-echo, meaningful evidential weight). A single source — however loud, however often echoed — never alerts on its own; future-dated items are stored but never alert.
+- **Hardened Fetching:** Only public http(s) URLs are fetched (no loopback/private/link-local targets, no embedded credentials, redirect targets re-validated), responses are capped at 2 MiB, feeds are fetched in parallel with exponential backoff on failure, and discovery queries are rate-limited.
+- **Duplicate & Echo Suppression:** Detects redundant or echoed reports via lexical sequence similarity (`>= 0.78`) and token cosine similarity (`>= 0.84`), discounting echo evidential weight (`0.25x`) while preserving visibility in channel-spread metrics.
+- **Fermi Decomposition & Log-Odds Bayesian Updating:** Synthesizes initial forecast probabilities across weighted conditional Fermi drivers and optional reference-class base rates in log-odds space (`ForecastQuestion.compute_fermi_prior`), applying sequential log-odds updates with `step_gain = 0.80` and archiving probability snapshots.
 - **Dual-Signal Gating, Shadow Logging & Calibration:** Separates broadcast **Salience ($S$)** from **Corroboration Confidence ($C$)**, modulates impact via a continuous `InterestProfile` multiplier, logs evaluations to SQLite (`newsticker_shadow.sqlite`) with **Shadow Mode** support, and computes post-resolution **Brier scores**.
 - **Interactive PyQt5 Monitor & Dynamic TTL Marquee:** Provides real-time inspection of topic clusters, provenance states, evaluated items, and grounded excerpts alongside a continuous marquee strip (`TickerMarqueeWidget`) with queue-pressure and signal-strength-modulated time-to-live (TTL) expiration.
 
@@ -20,9 +22,15 @@ Rather than ranking observations by engagement or conflating repetition with evi
 
 ```text
 ├── Newsticker.py            # Core claim/echo engine, Fermi/log-odds updater, source crawler, SQLite logger
-├── NewsTickerGui_2.py       # PyQt5 monitor UI, dynamic TTL marquee widget, source & Fermi dialogs
-├── newsticker_registry.json # Persisted source config, crawl settings, candidate pool, and approval/block state
-└── newsticker_shadow.sqlite # SQLite audit log of evaluations, probabilities, and alert/shadow status
+├── NewsTickerGui.py         # PyQt5 monitor UI, dynamic TTL marquee widget, source & Fermi dialogs
+├── tests/                   # Headless test suite for the core engine (pytest/unittest)
+├── pyproject.toml           # Project metadata; core is stdlib-only, GUI/dev are extras
+└── requirements.txt         # GUI dependency (PyQt5)
+
+Runtime files (created locally, git-ignored): `newsticker_registry.json`
+(persisted source config, crawl settings, candidate pool, approval/block
+state) and `newsticker_shadow.sqlite` (audit log of evaluations,
+probabilities, and alert/shadow status).
 
 ```
 
@@ -33,28 +41,30 @@ Rather than ranking observations by engagement or conflating repetition with evi
 ### Prerequisites
 
 * Python 3.9+
-* `PyQt5` (required for `NewsTickerGui_2.py`; `Newsticker.py` uses the Python standard library)
+* `PyQt5` (required for `NewsTickerGui.py`; `Newsticker.py` uses the Python standard library)
 
 ```bash
-pip install PyQt5
+pip install -r requirements.txt
+# or, with test tooling:
+pip install -e ".[gui,dev]"
 
 ```
 
 ### Launching the Monitor
 
 ```bash
-python NewsTickerGui_2.py
+python NewsTickerGui.py
 
 ```
 
 To syntax-check both modules without launching the GUI:
 
 ```bash
-python -m py_compile Newsticker.py NewsTickerGui_2.py
+python -m py_compile Newsticker.py NewsTickerGui.py
 
 ```
 
-At startup, `NewsTickerGui_2.py` probes network and RF/antenna availability, enables auto-crawl/auto-approve on the source registry, runs an initial web/RSS discovery pass when online and not in `rf_only` mode, and starts background polling (`15s` interval) alongside manual claim ingestion and `poll now` triggers.
+At startup, `NewsTickerGui.py` probes network and RF/antenna availability and starts background polling (`60s` interval, conditional GETs via ETag/Last-Modified) alongside manual claim ingestion and `poll now` triggers. Source discovery (auto-crawl) and auto-approval of discovered feeds are **opt-in**: they stay off until enabled in the source dialog, the user's saved choice is never overridden at startup, and auto-discovered feeds start at a probation source weight (`0.35`) instead of the curated-feed default (`0.75`).
 
 ---
 
@@ -62,10 +72,10 @@ At startup, `NewsTickerGui_2.py` probes network and RF/antenna availability, ena
 
 The system transforms an asynchronous stream of textual observations into auditable, excerpt-grounded ticker alerts through five stages:
 
-1. **Provenance-Preserving Ingestion:** Each observation records item ID, channel identity, frequency/transmission band, source reliability weight, transcription confidence, timestamp, payload text, and optional metadata.
+1. **Provenance-Preserving Ingestion:** Each observation records item ID, channel identity, frequency/transmission band, source reliability weight, transcription confidence, timestamp, payload text, and optional metadata. Feed items carry their `pubDate`/`published` time, GUID, and link when present — old items do not look fresh, and deduplication keys on the GUID.
 2. **Claim Parsing & Echo Attribution:** `default_claim_parser` extracts certainty, directional signal, normalized tokens, and top topics, while `_detect_echo` checks prior cluster evidence to distinguish novel origins from echoes.
-3. **Dynamic Topic Clustering:** `_match_or_create_cluster` matches claims against existing clusters via token cosine similarity (`>= 0.24`) or creates a new cluster with inferred domain (`maritime`, `infrastructure`, `geopolitics`, `general`) and regime (`baseline`, `elevated`) tags and an attached `ForecastQuestion`.
-4. **Fermi Prior & Log-Odds Sequential Updating:** Active forecast questions combine conditional driver probabilities and optional base rates in log-odds space and update sequentially (`step_gain = 0.55`) as weighted directional evidence arrives.
+3. **Dynamic Topic Clustering:** `_match_or_create_cluster` matches claims against existing clusters via token cosine similarity (`>= 0.22`) or creates a new cluster with inferred domain (`maritime`, `infrastructure`, `geopolitics`, `general`) and regime (`baseline`, `elevated`) tags and an attached `ForecastQuestion`.
+4. **Fermi Prior & Log-Odds Sequential Updating:** Active forecast questions combine conditional driver probabilities and optional base rates in log-odds space and update sequentially (`step_gain = 0.80`) as weighted directional evidence arrives.
 5. **Dual-Signal Evaluation & Gated Emission:** Salience, unexpectedness, time-decayed accumulation, and corroboration confidence are computed independently, modulated by `InterestProfile` relevance, and gated by cooldown windows, alert thresholds, and Shadow Mode.
 
 ---
@@ -76,7 +86,7 @@ Consider a temporally ordered sequence of observations arriving at timestamps $t
 
 $$x_i = \big(c_i,\, b_i,\, w^{\text{src}}_i,\, t_i,\, \tau_i,\, \gamma_i\big)$$
 
-* $c_i \in \mathcal{C}$: channel or source identifier, with $|\mathcal{C}| = N_c$ total monitored channels (`8` in `build_production_engine()`).
+* $c_i \in \mathcal{C}$: channel or source identifier, with $|\mathcal{C}| = N_c$ total monitored channels (`4` in `build_production_engine()`).
 * $b_i$: transmission band or medium (e.g., `shortwave`, `teletext`, `rss`, `vhf`, `navtex`, `web-sdr`).
 * $w^{\text{src}}_i \in [0.05, 0.95]$: reliability weight assigned to channel $c_i$.
 * $t_i$: observation timestamp.
@@ -85,7 +95,7 @@ $$x_i = \big(c_i,\, b_i,\, w^{\text{src}}_i,\, t_i,\, \tau_i,\, \gamma_i\big)$$
 
 From $\gamma_i$, `default_claim_parser` produces:
 
-* Certainty category $\kappa_i \in \{\text{confirmed}, \text{reported}, \text{speculative}\}$ with multiplier $\mu_{\text{cert}}(\kappa_i) \in \{1.00, 0.78, 0.45\}$.
+* Certainty category $\kappa_i \in \{\text{confirmed}, \text{reported}, \text{speculative}\}$ with multiplier $\mu_{\text{cert}}(\kappa_i) \in \{1.00, 0.85, 0.55\}$.
 * Directional signal $d_i \in [-1, 1]$, computed from positive escalation/disruption indicators (`+0.45` each) minus negative de-escalation/restoration indicators (`-0.45` each), clamped to $[-1.0, 1.0]$.
 * Verbatim/truncated excerpt $e_i$ (up to 180 characters), token `Counter`, and extracted topic keywords.
 
@@ -97,11 +107,11 @@ From $\gamma_i$, `default_claim_parser` produces:
 
 For an observation $i$ assigned to cluster $k$ with prior evidence set $\mathcal{E}_k$, pairwise lexical sequence similarity `SequenceMatcher` ratio $r_{\text{seq}}(\gamma_i, \gamma_j)$ (on the first 240 lowercase characters) and token cosine similarity $s_{\cos}(\mathbf{v}_i, \mathbf{v}_j)$ are evaluated against $j \in \mathcal{E}_k$. Observation $i$ is classified as an echo ($\mathbb{I}_{\text{echo}}(i) = 1$) if:
 
-$$\max_{j \in \mathcal{E}_k} r_{\text{seq}}(\gamma_i, \gamma_j) \ge 0.72 \quad \lor \quad \max_{j \in \mathcal{E}_k} s_{\cos}(\mathbf{v}_i, \mathbf{v}_j) \ge 0.78$$
+$$\max_{j \in \mathcal{E}_k} r_{\text{seq}}(\gamma_i, \gamma_j) \ge 0.78 \quad \lor \quad \max_{j \in \mathcal{E}_k} s_{\cos}(\mathbf{v}_i, \mathbf{v}_j) \ge 0.84$$
 
 When $\mathbb{I}_{\text{echo}}(i) = 1$, item $i$ inherits the origin identifier $o_i = o_{j^*}$ of its closest match; otherwise $o_i = i$. The independence multiplier is:
 
-$$\mu_{\text{indep}}(i) = \begin{cases} 0.15, & \text{if } \mathbb{I}_{\text{echo}}(i) = 1 \\ 1.00, & \text{otherwise.} \end{cases}$$
+$$\mu_{\text{indep}}(i) = \begin{cases} 0.25, & \text{if } \mathbb{I}_{\text{echo}}(i) = 1 \\ 1.00, & \text{otherwise.} \end{cases}$$
 
 ### 3.2 Evidential Weight
 
@@ -127,11 +137,11 @@ When a reference-class base rate $p^{\text{base}}_k \in [0.01, 0.99]$ is set wit
 
 $$p^{(0)}_k = \operatorname{clip}\!\Big(\sigma\!\big(w_{\text{base}} \operatorname{logit}(p^{\text{base}}_k) + (1 - w_{\text{base}}) z^{\text{drv}}_k\big),\, 0.01,\, 0.99\Big)$$
 
-In `NewsTickerGui_2.py`, saving changes in `FermiForecastDialog` resets probability to the new Fermi prior only when the cluster has no stored evidence yet (`reset_probability=not has_evidence`), preserving prior evidence updates on active clusters.
+In `NewsTickerGui.py`, saving changes in `FermiForecastDialog` resets probability to the new Fermi prior only when the cluster has no stored evidence yet (`reset_probability=not has_evidence`), preserving prior evidence updates on active clusters.
 
 ### 4.2 Sequential Log-Odds Update
 
-When an unresolved forecast is attached at timestamp $t_i$, the pre-update probability $p^{\text{prior}}_k \in [0.01, 0.99]$ is recorded and updated with `step_gain` $\alpha = 0.55$:
+When an unresolved forecast is attached at timestamp $t_i$, the pre-update probability $p^{\text{prior}}_k \in [0.01, 0.99]$ is recorded and updated with `step_gain` $\alpha = 0.80$:
 
 $$z^{\text{post}}_k = \operatorname{logit}(p^{\text{prior}}_k) + \alpha \, d_i \, W_i$$
 
@@ -153,21 +163,21 @@ $$S(k, t) = \operatorname{clip}\!\left(0.55 \frac{|\mathcal{C}_{6\text{h}}(k, t)
 
 ### 5.2 Unexpectedness ($U$)
 
-Unexpectedness scales the single-step probability shift relative to `0.20`:
+Unexpectedness scales the single-step probability shift relative to `0.15`:
 
-$$U_i = \begin{cases} \operatorname{clip}\!\left(\dfrac{|p^{\text{post}}_k - p^{\text{prior}}_k|}{0.20},\; 0.0,\; 1.0\right), & \text{if } p^{\text{prior}}_k \text{ and } p^{\text{post}}_k \text{ exist} \\ 0.0, & \text{otherwise.} \end{cases}$$
+$$U_i = \begin{cases} \operatorname{clip}\!\left(\dfrac{|p^{\text{post}}_k - p^{\text{prior}}_k|}{0.15},\; 0.0,\; 1.0\right), & \text{if } p^{\text{prior}}_k \text{ and } p^{\text{post}}_k \text{ exist} \\ 0.0, & \text{otherwise.} \end{cases}$$
 
 ### 5.3 Time-Decayed Accumulation ($A$)
 
-Define outcome openness $\mathcal{O}_k(p) = 1.0$ if $p$ is `None` or $0.03 < p < 0.97$, and $0.25$ otherwise. With a $36\text{-hour}$ exponential decay constant and saturation denominator `1.4`:
+Define outcome openness $\mathcal{O}_k(p) = 1.0$ if $p$ is `None` or $0.03 < p < 0.97$, and $0.25$ otherwise. With a $36\text{-hour}$ exponential decay constant and saturation denominator `1.1`:
 
-$$A(k, t) = \operatorname{clip}\!\left(\mathcal{O}_k(p) \left[1 - \exp\!\left(-\frac{1}{1.4} \sum_{j \in \mathcal{E}_k,\, t_j \le t} W_j \exp\!\left(-\frac{\max(0, t - t_j)}{36\text{h}}\right)\right)\right],\; 0.0,\; 1.0\right)$$
+$$A(k, t) = \operatorname{clip}\!\left(\mathcal{O}_k(p) \left[1 - \exp\!\left(-\frac{1}{1.1} \sum_{j \in \mathcal{E}_k,\, t_j \le t} W_j \exp\!\left(-\frac{\max(0, t - t_j)}{36\text{h}}\right)\right)\right],\; 0.0,\; 1.0\right)$$
 
 ### 5.4 Corroboration Confidence ($C$) & Provenance Classification
 
-Let $\mathcal{I}_k \subseteq \mathcal{E}_k$ denote non-echo origin items (`not ev.is_echo`) with $W_j \ge 0.20$, and let $\bar{q}_k$ be the mean of $\operatorname{clamp}(w^{\text{src}}_j, 0.05, 0.95) \cdot \operatorname{clamp}(\tau_j, 0.0, 1.0)$ over $j \in \mathcal{I}_k$ (or `0.10` if $\mathcal{I}_k$ is empty). Confidence is:
+Let $\mathcal{I}_k \subseteq \mathcal{E}_k$ denote non-echo origin items (`not ev.is_echo`) with $W_j \ge 0.15$, and let $\bar{q}_k$ be the mean of $\operatorname{clamp}(w^{\text{src}}_j, 0.05, 0.95) \cdot \operatorname{clamp}(\tau_j, 0.0, 1.0)$ over $j \in \mathcal{I}_k$ (or `0.25` if $\mathcal{I}_k$ is empty). Confidence is:
 
-$$C(k, t) = \operatorname{clip}\!\left(\big(1 - e^{-|\mathcal{I}_k|/2}\big)\big(0.40 + 0.60\,\bar{q}_k\big),\; 0.0,\; 1.0\right)$$
+$$C(k, t) = \operatorname{clip}\!\left(\big(1 - e^{-|\mathcal{I}_k|/1.4}\big)\big(0.50 + 0.50\,\bar{q}_k\big),\; 0.0,\; 1.0\right)$$
 
 Provenance classification (`_compute_confidence`) assigns one of five labels based on origin count, quality, directional disagreement ($d_j > 0.2$ and $d_m < -0.2$ among origins with $|\mathcal{I}_k| \ge 2$), confidence, and surge threshold $\theta_S$:
 
@@ -183,9 +193,9 @@ For interest score $\eta_i \in [0, 1]$ from `InterestProfile.score_text`:
 
 $$\mu_{\text{int}}(\eta_i) = \begin{cases} 1.0 - (1.0 - m_{\text{out}})\,\operatorname{clip}\!\big(2(0.50 - \eta_i),\, 0.0,\, 1.0\big), & \text{if } \eta_i < 0.50 \\ 1.0 + (m_{\text{in}} - 1.0)\,\operatorname{clip}\!\big(2(\eta_i - 0.50),\, 0.0,\, 1.0\big), & \text{if } \eta_i \ge 0.50. \end{cases}$$
 
-With effective impact $I^{\text{eff}}_{k,i} = I_k \cdot \mu_{\text{int}}(\eta_i)$ (default impact `0.45` if no forecast is attached), composite **Power Level** is:
+With effective impact $I^{\text{eff}}_{k,i} = I_k \cdot \mu_{\text{int}}(\eta_i)$ (default impact `0.50` if no forecast is attached), composite **Power Level** is:
 
-$$\Psi_i = I^{\text{eff}}_{k,i} \Big(0.45\,S(k, t_i) + 0.55\,U_i\,C(k, t_i) + 0.45\,A(k, t_i)\,C(k, t_i)\Big)$$
+$$\Psi_i = I^{\text{eff}}_{k,i} \Big(0.50\,S(k, t_i) + 0.55\,U_i\,C(k, t_i) + 0.45\,A(k, t_i)\,C(k, t_i)\Big)$$
 
 ---
 
@@ -195,11 +205,11 @@ $$\Psi_i = I^{\text{eff}}_{k,i} \Big(0.45\,S(k, t_i) + 0.55\,U_i\,C(k, t_i) + 0.
 
 Three trigger conditions are checked at each ingestion:
 
-* `rapid_broadcast_surge`: $S \ge \theta_S$ (`0.62` default)
-* `unexpected_development`: $U_i\,C(k, t_i) \ge 0.18$
-* `sustained_accumulation`: $A(k, t_i)\,C(k, t_i) \ge 0.28$
+* `rapid_broadcast_surge`: $S \ge \theta_S$ (`0.45` default)
+* `unexpected_development`: $U_i\,C(k, t_i) \ge 0.14$
+* `sustained_accumulation`: $A(k, t_i)\,C(k, t_i) \ge 0.20$
 
-A cooldown window of `cooldown_sec = 120.0s` since `cluster.last_alert_at` suppresses repeated alerts unless `rapid_broadcast_surge` or `unexpected_development` is triggered. Outside cooldown (or when overridden), an alert is emitted when $\Psi_i \ge \theta_{\Psi}$ (`0.36` default), `rapid_broadcast_surge` is triggered, or `unexpected_development` is triggered—provided `shadow_mode` is `False`. Emitted alerts format as:
+A cooldown window of `cooldown_sec = 60.0s` since `cluster.last_alert_at` suppresses repeated alerts unless `rapid_broadcast_surge` or `unexpected_development` is triggered. Two hard gates apply before any of this: at least `min_origins_for_alert` (default `2`) independent origin channels must support the cluster, and the item must not be future-dated beyond clock-skew tolerance. Outside cooldown (or when overridden), an alert is emitted when $\Psi_i \ge \theta_{\Psi}$ (`0.20` default), `rapid_broadcast_surge` is triggered, or `unexpected_development` is triggered—provided `shadow_mode` is `False`. Emitted alerts format as:
 
 `[{provenance_tag} · Ψ={power_level:.2f} P={posterior_prob:.0%}] {excerpt}`
 
@@ -219,7 +229,18 @@ $$\text{BS} = (p - y)^2 \in [0, 1], \qquad y \in \{0, 1\}$$
 
 ---
 
-## 7. Extensions & Methodological Refinements
+## 7. Tests
+
+The core engine is covered by a headless suite (parser, fetcher hardening,
+echo/corroboration gating, Fermi prior, feed metadata, dedup, registry):
+
+```bash
+python -m pytest tests/
+# or without pytest:
+python -m unittest discover -s tests
+```
+
+## 8. Extensions & Methodological Refinements
 
 * **Structured Claim Extraction:** Replace keyword/regex heuristics in `default_claim_parser` with typed schema extraction (e.g., BAML or structured LLM outputs) or specialized domain lexicons.
 * **Dense Semantic Representation:** Augment token cosine similarity and `SequenceMatcher` ratios in `_match_or_create_cluster` and `_detect_echo` with dense embeddings for stronger paraphrase and cross-lingual matching.

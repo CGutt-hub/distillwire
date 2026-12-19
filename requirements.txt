@@ -1,0 +1,2 @@
+# GUI only; the core engine (Newsticker.py) uses the standard library.
+PyQt5>=5.15
