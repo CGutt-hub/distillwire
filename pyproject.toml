@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "distillwire"
+version = "0.2.0"
+description = "Ambient News Ticker — Forecast & Salience Monitor (salience is not corroboration)"
+readme = "Readme.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+# The core engine (Newsticker.py) is standard-library only.
+dependencies = []
+
+[project.optional-dependencies]
+gui = ["PyQt5>=5.15"]
+dev = ["pytest>=7"]
+
+[tool.setuptools]
+py-modules = ["Newsticker", "NewsTickerGui"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
