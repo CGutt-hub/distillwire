@@ -48,6 +48,7 @@ from Newsticker import (
     FermiDriver,
     ForecastQuestion,
     InterestProfile,
+    PROBATION_SOURCE_WEIGHT,
     TopicCluster,
     apply_candidate_approval,
     default_http_fetch,
@@ -262,10 +263,14 @@ def _sync_approved_sources_to_config(engine: AmbientForecasterTicker, candidates
                 if url not in seen_rf:
                     existing_rf.append(url)
                     seen_rf.add(url)
+                    # Discovered sources start on probation, not at the
+                    # weight of a curated feed.
+                    cfg.source_weights.setdefault(url, PROBATION_SOURCE_WEIGHT)
             else:
                 if url not in seen_rss:
                     existing_rss.append(url)
                     seen_rss.add(url)
+                    cfg.source_weights.setdefault(url, PROBATION_SOURCE_WEIGHT)
 
         cfg.rss_feed_urls = existing_rss
         cfg.frequency_endpoints = existing_rf
@@ -1285,7 +1290,7 @@ class StreamWorker(QThread):
     def __init__(
         self,
         engine: AmbientForecasterTicker,
-        poll_interval_sec: float = 15.0,
+        poll_interval_sec: float = 60.0,
         poll_enabled: bool = True,
     ) -> None:
         super().__init__()
@@ -1410,7 +1415,7 @@ class AmbientTickerWindow(QMainWindow):
         self.setStyleSheet(PRO_DARK_STYLESHEET)
         self._init_ui()
 
-        self.worker = StreamWorker(self.engine, poll_interval_sec=15.0, poll_enabled=True)
+        self.worker = StreamWorker(self.engine, poll_interval_sec=60.0, poll_enabled=True)
         self.worker.item_evaluated.connect(self.on_item_evaluated)
         self.worker.route_updated.connect(self._on_route_updated)
         self.worker.discovered_count.connect(self._on_background_discovered)
@@ -1427,8 +1432,8 @@ class AmbientTickerWindow(QMainWindow):
         with self.engine._state_lock:
             reg = self.engine.registry_state
             reg.wizard_completed = True
-            reg.auto_crawl_enabled = True
-            reg.auto_approve_discovered = True
+            # Respect the user's saved auto-crawl/auto-approve choice;
+            # startup must not silently re-enable discovery.
             reg.config.mode = normalize_route_mode(reg.config.mode)
             if not reg.search_queries:
                 reg.search_queries = list(DEFAULT_SEARCH_QUERIES)
@@ -1469,7 +1474,9 @@ class AmbientTickerWindow(QMainWindow):
         has_net = check_internet_available(timeout_sec=timeout, fetcher=fetcher)
         self._last_net_tag = "net:ok" if has_net else "net:off"
 
-        if has_net and mode_val != "rf_only":
+        with self.engine._state_lock:
+            auto_crawl = self.engine.registry_state.auto_crawl_enabled
+        if has_net and mode_val != "rf_only" and auto_crawl:
             self._kickoff_standard_web_scrape()
         else:
             self.route_label.setText(self._format_route_status("baseline ready — polling..."))
@@ -2120,8 +2127,8 @@ def build_production_engine() -> AmbientForecasterTicker:
         out_of_interest_multiplier=0.75,
     )
     registry_state = load_source_registry(DEFAULT_REGISTRY_PATH)
-    registry_state.auto_crawl_enabled = True
-    registry_state.auto_approve_discovered = True
+    # auto_crawl_enabled / auto_approve_discovered keep the user's saved
+    # values (opt-in by default); do not force them on here.
     registry_state.config.mode = normalize_route_mode(registry_state.config.mode)
     registry_state.config.enable_rss = True
     registry_state.config.allow_web_fallback = True
