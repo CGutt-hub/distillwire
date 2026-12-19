@@ -38,7 +38,10 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from Newsticker import (
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))
+
+from distillwire.engine import (
     AmbientForecasterTicker,
     BroadcastItem,
     DEFAULT_REGISTRY_PATH,

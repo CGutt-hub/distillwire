@@ -21,8 +21,12 @@ Rather than ranking observations by engagement or conflating repetition with evi
 ## Repository Layout
 
 ```text
-├── Newsticker.py            # Core claim/echo engine, Fermi/log-odds updater, source crawler, SQLite logger
-├── NewsTickerGui.py         # PyQt5 monitor UI, dynamic TTL marquee widget, source & Fermi dialogs
+├── distillwire/             # Core engine package (stdlib-only)
+│   └── engine.py            # Claim/echo engine, Fermi/log-odds updater, crawler, SQLite logger
+├── desktop/
+│   └── NewsTickerGui.py     # PyQt5 monitor UI, dynamic TTL marquee, source & Fermi dialogs
+├── android/                 # Android app (Chaquopy: same engine + WebView UI)
+├── Newsticker.py            # Compatibility shim (re-exports distillwire.engine)
 ├── tests/                   # Headless test suite for the core engine (pytest/unittest)
 ├── pyproject.toml           # Project metadata; core is stdlib-only, GUI/dev are extras
 └── requirements.txt         # GUI dependency (PyQt5)
@@ -41,7 +45,7 @@ probabilities, and alert/shadow status).
 ### Prerequisites
 
 * Python 3.9+
-* `PyQt5` (required for `NewsTickerGui.py`; `Newsticker.py` uses the Python standard library)
+* `PyQt5` (required for the desktop GUI; the engine in `distillwire/` uses the Python standard library)
 
 ```bash
 pip install -r requirements.txt
@@ -53,18 +57,46 @@ pip install -e ".[gui,dev]"
 ### Launching the Monitor
 
 ```bash
-python NewsTickerGui.py
+python desktop/NewsTickerGui.py
 
 ```
 
 To syntax-check both modules without launching the GUI:
 
 ```bash
-python -m py_compile Newsticker.py NewsTickerGui.py
+python -m py_compile distillwire/engine.py desktop/NewsTickerGui.py
 
 ```
 
-At startup, `NewsTickerGui.py` probes network and RF/antenna availability and starts background polling (`60s` interval, conditional GETs via ETag/Last-Modified) alongside manual claim ingestion and `poll now` triggers. Source discovery (auto-crawl) and auto-approval of discovered feeds are **opt-in**: they stay off until enabled in the source dialog, the user's saved choice is never overridden at startup, and auto-discovered feeds start at a probation source weight (`0.35`) instead of the curated-feed default (`0.75`).
+At startup, the desktop GUI probes network and RF/antenna availability and starts background polling (`60s` interval, conditional GETs via ETag/Last-Modified) alongside manual claim ingestion and `poll now` triggers. Source discovery (auto-crawl) and auto-approval of discovered feeds are **opt-in**: they stay off until enabled in the source dialog, the user's saved choice is never overridden at startup, and auto-discovered feeds start at a probation source weight (`0.35`) instead of the curated-feed default (`0.75`).
+
+---
+
+## Android App
+
+The Android app reuses the exact same engine (`distillwire/engine.py`,
+copied into the build tree by the `syncEngine` Gradle task — no fork)
+via [Chaquopy](https://chaquo.com/chaquopy/), with a WebView UI:
+feed polling (BBC/NYT/Al Jazeera defaults), topic clusters ranked by
+Power Level Ψ, marquee alerts gated on ≥2 independent channels,
+manual claim ingestion, and the source list.
+
+### Build
+
+Requirements: JDK 17, Android SDK (platform 35, build-tools 35),
+Python 3.12 on the build machine (`buildPython` must match the app
+Python version), Gradle 8.9.
+
+```bash
+cd android
+echo "sdk.dir=/path/to/android-sdk" > local.properties
+gradle assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+```
+
+The debug APK is signed with the debug key and can be sideloaded
+(allow "install unknown apps" for your file manager/browser).
+`arm64-v8a` only, minSdk 26.
 
 ---
 
@@ -137,7 +169,7 @@ When a reference-class base rate $p^{\text{base}}_k \in [0.01, 0.99]$ is set wit
 
 $$p^{(0)}_k = \operatorname{clip}\!\Big(\sigma\!\big(w_{\text{base}} \operatorname{logit}(p^{\text{base}}_k) + (1 - w_{\text{base}}) z^{\text{drv}}_k\big),\, 0.01,\, 0.99\Big)$$
 
-In `NewsTickerGui.py`, saving changes in `FermiForecastDialog` resets probability to the new Fermi prior only when the cluster has no stored evidence yet (`reset_probability=not has_evidence`), preserving prior evidence updates on active clusters.
+In the desktop GUI, saving changes in `FermiForecastDialog` resets probability to the new Fermi prior only when the cluster has no stored evidence yet (`reset_probability=not has_evidence`), preserving prior evidence updates on active clusters.
 
 ### 4.2 Sequential Log-Odds Update
 

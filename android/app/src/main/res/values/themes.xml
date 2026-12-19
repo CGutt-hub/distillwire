@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Gelb-Grau wie cgutt-hub.github.io/5ha99y -->
+    <style name="Theme.Distillwire" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0f0f0f</item>
+        <item name="android:statusBarColor">#0f0f0f</item>
+        <item name="android:navigationBarColor">#0f0f0f</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

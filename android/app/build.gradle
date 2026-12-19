@@ -1,0 +1,70 @@
+plugins {
+    id "com.android.application"
+    id "com.chaquo.python"
+}
+
+// The Python engine lives once, in ../../distillwire. Copy it into the
+// build tree so Chaquopy packages exactly the tested code — no fork.
+def engineSyncDir = layout.buildDirectory.dir("generated/python")
+tasks.register("syncEngine", Copy) {
+    from(rootDir.toPath().resolve("../distillwire").toFile()) {
+        into "distillwire"
+    }
+    into engineSyncDir
+}
+
+android {
+    namespace "io.github.cgutthub.distillwire"
+    compileSdk 35
+    buildToolsVersion "35.0.0"
+
+    defaultConfig {
+        applicationId "io.github.cgutthub.distillwire"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "0.3.0"
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+    }
+
+    sourceSets {
+        main {
+            python.srcDirs = ["src/main/python", engineSyncDir.get().asFile]
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        // buildPython must match the app Python major.minor (Chaquopy 17).
+        buildPython = [System.getenv("DISTILLWIRE_BUILD_PYTHON") ?: "python3"]
+    }
+}
+
+tasks.configureEach {
+    if (name.contains("PythonSources") || name.contains("PythonRequirements")) {
+        dependsOn("syncEngine")
+    }
+}
+
+// Keep javac in-process (also avoids worker-daemon issues in sandboxes
+// without localhost TCP).
+tasks.withType(JavaCompile).configureEach {
+    options.fork = false
+}

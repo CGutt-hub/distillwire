@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "distillwire"
-version = "0.2.0"
+version = "0.3.0"
 description = "Ambient News Ticker — Forecast & Salience Monitor (salience is not corroboration)"
 readme = "Readme.md"
 requires-python = ">=3.9"
@@ -17,7 +17,8 @@ gui = ["PyQt5>=5.15"]
 dev = ["pytest>=7"]
 
 [tool.setuptools]
-py-modules = ["Newsticker", "NewsTickerGui"]
+packages = ["distillwire"]
+py-modules = ["Newsticker"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
