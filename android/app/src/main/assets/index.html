@@ -41,7 +41,7 @@
   <button id="pollBtn" onclick="poll()">▶ Feeds pollen</button>
   <span class="meta" id="meta">Engine startet …</span>
 </div>
-<section><h2>Topic-Cluster nach Power Level Ψ</h2><div id="clusters"><p class="empty">Noch keine Daten. „Feeds pollen“ lädt BBC, NYT und Al Jazeera.</p></div></section>
+<section><h2>Topic-Cluster nach Power Level Ψ</h2><div id="clusters"><p class="empty">Lade Feeds (BBC, NYT, Al Jazeera) …</p></div></section>
 <section><h2>Manuelle Meldung</h2>
   <input id="claimText" placeholder="Meldung, z. B. Port blockade escalation, shipping halted">
   <select id="claimChannel"><option>manual-a</option><option>manual-b</option><option>manual-c</option></select>
@@ -58,6 +58,7 @@ window.onState=function(s){
   const lp=s.last_poll||{};
   document.getElementById('meta').textContent=lp.at?(`Letzter Poll ${lp.at} · ${lp.items} Items · ${lp.alerts} Alerts`):'Bereit.';
   if(lp.error)document.getElementById('meta').innerHTML+='<div class="err">'+esc(lp.error)+'</div>';
+  const fe=s.feed_errors||{};Object.keys(fe).forEach(u=>{document.getElementById('meta').innerHTML+='<div class="err">Feed-Fehler '+esc(u)+': '+esc(fe[u])+'</div>'});
   if(s.alerts&&s.alerts.length)document.getElementById('marqueeInner').textContent=s.alerts.join('   +++   ');
   document.getElementById('sources').innerHTML=(s.sources||[]).map(u=>'<li>'+esc(u)+'</li>').join('');
   const el=document.getElementById('clusters');
@@ -71,6 +72,10 @@ window.onState=function(s){
   </div>`).join('');
 };
 Android.ready();
+// Autostart: opening the app starts polling, then every 60 s.
+// The button stays as a manual refresh, not a requirement.
+poll();
+setInterval(()=>{if(!document.getElementById('pollBtn').disabled)poll()},60000);
 </script>
 </body>
 </html>

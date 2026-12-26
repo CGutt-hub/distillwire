@@ -50,7 +50,18 @@ PROBATION_SOURCE_WEIGHT = 0.35
 # Fetcher hardening limits.
 MAX_FETCH_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 5
-USER_AGENT = "distillwire/0.2 (+https://github.com/CGutt-hub/distillwire)"
+# Bounded long-running state: a ticker that never forgets eventually
+# only measures its own memory. Caps keep ingest cost flat over weeks.
+MAX_FEED_ITEMS_PARSED = 100
+MAX_FRESH_PER_FEED = 25
+MAX_EVIDENCE_PER_CLUSTER = 300
+EVIDENCE_RETENTION_DAYS = 7
+MAX_FORECAST_HISTORY = 500
+MAX_RECENT_ALERTS = 100
+MAX_HTTP_CACHE_ENTRIES = 64
+MAX_DISCOVERY_CANDIDATES_EXAMINED = 60
+STALE_ALERT_HOURS = 24.0
+USER_AGENT = "distillwire/0.4 (+https://github.com/CGutt-hub/distillwire)"
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -141,9 +152,30 @@ def _parse_iso_ts(raw_ts: Optional[str], fallback: Optional[datetime] = None) ->
 
 def _safe_float(value, default: float) -> float:
     try:
-        return float(value)
+        out = float(value)
     except (TypeError, ValueError):
         return default
+    return out if math.isfinite(out) else default
+
+
+def _safe_bool(value, default: bool = False) -> bool:
+    """Registry JSON booleans, strictly: the string "false" is False.
+
+    bool("false") is True in Python, which would silently enable radio
+    routes or auto-crawl from a hand-edited registry file.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+        return default
+    if value is None:
+        return default
+    return bool(value)
 
 
 def _str_list(value) -> List[str]:
@@ -282,7 +314,7 @@ class ConditionalHttpCache:
 
     def __init__(self, max_bytes: int = MAX_FETCH_BYTES) -> None:
         self._lock = threading.Lock()
-        self._entries: Dict[str, Tuple[Optional[str], Optional[str], str]] = {}
+        self._entries: "OrderedDict[str, Tuple[Optional[str], Optional[str], str]]" = OrderedDict()
         self._max_bytes = max_bytes
 
     def fetch(self, url: str, timeout_sec: float = 6.0) -> str:
@@ -309,6 +341,9 @@ class ConditionalHttpCache:
             raise
         with self._lock:
             self._entries[url] = (new_etag, new_lm, body)
+            self._entries.move_to_end(url)
+            while len(self._entries) > MAX_HTTP_CACHE_ENTRIES:
+                self._entries.popitem(last=False)
         return body
 
 
@@ -427,7 +462,7 @@ class InterestProfile:
         if not terms:
             return 0.5
         low = text.lower()
-        hits = sum(1 for t in terms if t in low)
+        hits = sum(1 for t in terms if _contains_stem(low, t))
         return _clamp(0.30 + 0.25 * hits, 0.0, 1.0)
 
     def multiplier_for(self, score: float) -> float:
@@ -458,8 +493,8 @@ class FermiDriver:
         return cls(
             name=str(data.get("name", "Driver")),
             assumption=str(data.get("assumption", "")),
-            probability=_clamp(float(data.get("probability", 0.50)), 0.01, 0.99),
-            weight=max(0.0, float(data.get("weight", 0.25))),
+            probability=_clamp(_safe_float(data.get("probability", 0.50), 0.50), 0.01, 0.99),
+            weight=max(0.0, _safe_float(data.get("weight", 0.25), 0.25)),
         )
 
 
@@ -661,11 +696,11 @@ class DataSourceConfig:
                     weights[url_key] = _clamp(_safe_float(val, DEFAULT_SOURCE_WEIGHT), 0.05, 0.95)
         return cls(
             mode=normalize_route_mode(data.get("mode", "auto")),
-            enable_radio=bool(data.get("enable_radio", False)),
-            enable_teletext=bool(data.get("enable_teletext", False)),
-            enable_rss=bool(data.get("enable_rss", True)),
-            allow_web_fallback=bool(data.get("allow_web_fallback", True)),
-            local_rf_available=bool(data.get("local_rf_available", False)),
+            enable_radio=_safe_bool(data.get("enable_radio", False), False),
+            enable_teletext=_safe_bool(data.get("enable_teletext", False), False),
+            enable_rss=_safe_bool(data.get("enable_rss", True), True),
+            allow_web_fallback=_safe_bool(data.get("allow_web_fallback", True), True),
+            local_rf_available=_safe_bool(data.get("local_rf_available", False), False),
             websdr_url=str(data.get("websdr_url", "")),
             radio_stream_url=str(data.get("radio_stream_url", "")),
             teletext_web_url=str(data.get("teletext_web_url", "")),
@@ -755,9 +790,9 @@ class SourceRegistryState:
         rej_doms = {d.lower() for d in _str_list(data.get("rejected_domains", []))}
         return cls(
             config=DataSourceConfig.from_dict(cfg_raw),
-            wizard_completed=bool(data.get("wizard_completed", True)),
-            auto_crawl_enabled=bool(data.get("auto_crawl_enabled", False)),
-            auto_approve_discovered=bool(data.get("auto_approve_discovered", False)),
+            wizard_completed=_safe_bool(data.get("wizard_completed", True), True),
+            auto_crawl_enabled=_safe_bool(data.get("auto_crawl_enabled", False), False),
+            auto_approve_discovered=_safe_bool(data.get("auto_approve_discovered", False), False),
             crawl_interval_sec=max(60.0, _safe_float(data.get("crawl_interval_sec", 900.0), 900.0)),
             search_queries=queries,
             index_urls=index_urls,
@@ -937,6 +972,8 @@ def _parse_feed_items(xml_or_html: str, source_url: str, now: datetime) -> List[
             published = _parse_feed_datetime(
                 _child_text(item, ("pubdate", "published", "updated", "date"))
             )
+            if len(out) >= MAX_FEED_ITEMS_PARSED:
+                break
             out.append(
                 FeedEntry(
                     title=title or domain,
@@ -1003,7 +1040,7 @@ def scrape_web_for_news_sources(
         except Exception:
             continue
 
-    for url, stype in candidate_urls:
+    for url, stype in candidate_urls[:MAX_DISCOVERY_CANDIDATES_EXAMINED]:
         if url in known_urls or url in rejected_urls or url in seen_here:
             continue
         dom = _extract_domain(url)
@@ -1075,6 +1112,9 @@ class SourceConnector:
         self._seen_item_hashes: "OrderedDict[str, None]" = OrderedDict()
         self._http_cache = ConditionalHttpCache()
         self._failures: Dict[str, Tuple[int, float]] = {}  # url -> (count, next_try_monotonic)
+        # Last fetch error per URL, so a dead/blocked feed is visible
+        # as an honest error state instead of silent empty standby.
+        self.last_errors: Dict[str, str] = {}
         self._max_fetch_workers = max(1, int(max_fetch_workers))
 
     def set_config(self, config: DataSourceConfig) -> None:
@@ -1100,7 +1140,9 @@ class SourceConnector:
             return None  # still backing off; skip this feed quietly
         try:
             body = self._fetch(url, cfg)
-        except Exception:
+        except Exception as exc:
+            with self._seen_lock:
+                self.last_errors[url] = f"{type(exc).__name__}: {exc}"[:200]
             count += 1
             delay = min(900.0, 30.0 * (2 ** min(count - 1, 5)))
             with self._seen_lock:
@@ -1108,6 +1150,7 @@ class SourceConnector:
             return None
         with self._seen_lock:
             self._failures.pop(url, None)
+            self.last_errors.pop(url, None)
         return body
 
     def _fetch_many(self, urls: List[str], cfg: DataSourceConfig) -> Dict[str, Optional[str]]:
@@ -1201,7 +1244,7 @@ class SourceConnector:
                 body = bodies.get(ep)
                 if not body:
                     continue
-                for entry in _parse_feed_items(body, ep, ts)[:5]:
+                for entry in _parse_feed_items(body, ep, ts):
                     rf_items.append(
                         self._entry_to_item(
                             entry, ep, ts,
@@ -1223,7 +1266,7 @@ class SourceConnector:
                 if not body:
                     continue
                 dom = _extract_domain(url) or "web"
-                for entry in _parse_feed_items(body, url, ts)[:6]:
+                for entry in _parse_feed_items(body, url, ts):
                     web_items.append(
                         self._entry_to_item(
                             entry, url, ts,
@@ -1240,13 +1283,23 @@ class SourceConnector:
                 items.extend(web_items)
                 active_routes.append("web_streams")
 
+        # Seen-filter BEFORE the per-feed cap: slicing the feed first
+        # (top 6) silently dropped every burst item below the slice
+        # forever, because the next poll re-saw the same top items.
+        # Items over the fresh cap stay unseen, so the next poll
+        # delivers them instead of losing them.
         fresh_items: List[BroadcastItem] = []
+        fresh_per_feed: Dict[str, int] = {}
         with self._seen_lock:
             for it in items:
                 guid = str(it.metadata.get("guid") or "") if it.metadata else ""
                 key = self._dedup_key(it.channel, it.text, guid)
                 if key in self._seen_item_hashes:
                     continue
+                feed_key = str(it.metadata.get("feed_url") or it.channel) if it.metadata else it.channel
+                if fresh_per_feed.get(feed_key, 0) >= MAX_FRESH_PER_FEED:
+                    continue
+                fresh_per_feed[feed_key] = fresh_per_feed.get(feed_key, 0) + 1
                 self._seen_item_hashes[key] = None
                 while len(self._seen_item_hashes) > 4000:
                     self._seen_item_hashes.popitem(last=False)
@@ -1555,9 +1608,12 @@ class AmbientForecasterTicker:
         # not freeze ingest, settings, or the GUI. The connector serializes
         # concurrent polls internally; ingest takes the lock per item.
         raw_items, route = self.source_connector.poll(now=now)
+        eval_now = now or datetime.now(timezone.utc)
+        if eval_now.tzinfo is None:
+            eval_now = eval_now.replace(tzinfo=timezone.utc)
         results: List[EvaluationResult] = []
         for item in raw_items:
-            results.append(self.ingest(item))
+            results.append(self.ingest(item, now=eval_now))
         return results, route
 
     def background_discover_sources(self) -> List[DiscoveredSourceCandidate]:
@@ -1644,17 +1700,19 @@ class AmbientForecasterTicker:
         return sum(valid) / len(valid)
 
     def _infer_domain_and_regime(self, text: str) -> Tuple[str, str]:
+        # Word-initial stems, not substrings: "important report on soil"
+        # is not maritime ("port" in important/report, "oil" in soil).
         low = text.lower()
-        if any(k in low for k in ("port", "maritime", "shipping", "vessel", "strait", "canal", "navtex")):
+        if any(_contains_stem(low, k) for k in ("port", "maritime", "shipping", "vessel", "strait", "canal", "navtex", "harbour", "harbor")):
             domain = "maritime"
-        elif any(k in low for k in ("grid", "power", "pipeline", "energy", "gas", "oil", "telecom", "outage")):
+        elif any(_contains_stem(low, k) for k in ("grid", "pipeline", "energy", "telecom", "outage", "powerplant", "blackout")):
             domain = "infrastructure"
-        elif any(k in low for k in ("sanction", "diplomacy", "border", "treaty", "minister", "parliament", "election")):
+        elif any(_contains_stem(low, k) for k in ("sanction", "diplomacy", "diplomat", "border", "treaty", "minister", "parliament", "election")):
             domain = "geopolitics"
         else:
             domain = "general"
 
-        if any(k in low for k in ("emergency", "crisis", "escalat", "surge", "breakout", "blockade")):
+        if any(_contains_stem(low, k) for k in ("emergency", "crisis", "escalat", "surge", "breakout", "blockade")):
             regime = "elevated"
         else:
             regime = "baseline"
@@ -1684,7 +1742,7 @@ class AmbientForecasterTicker:
         if cid in self.clusters:
             cid = f"{cid}_{len(self.clusters) + 1}"
 
-        horizon_hours = float(item.metadata.get("horizon_hours", 168.0))
+        horizon_hours = max(1.0, _safe_float(item.metadata.get("horizon_hours", 168.0), 168.0))
         resolution_rule = str(
             item.metadata.get(
                 "resolution_rule",
@@ -1706,9 +1764,9 @@ class AmbientForecasterTicker:
                 topic_label=label,
                 question_text=f"Will '{label}' escalate or persist over {max(1, int(horizon_hours // 24))} days?",
                 resolution_deadline=item.timestamp + timedelta(hours=horizon_hours),
-                impact_score=_clamp(float(item.metadata.get("impact_score", 0.65)), 0.10, 1.00),
-                base_rate=item.metadata.get("base_rate", 0.25),
-                base_rate_weight=float(item.metadata.get("base_rate_weight", 0.35)),
+                impact_score=_clamp(_safe_float(item.metadata.get("impact_score", 0.65), 0.65), 0.10, 1.00),
+                base_rate=_clamp(_safe_float(item.metadata.get("base_rate", 0.25), 0.25), 0.01, 0.99),
+                base_rate_weight=_safe_float(item.metadata.get("base_rate_weight", 0.35), 0.35),
                 reference_class_note=str(item.metadata.get("reference_class_note", "Empirical reference class prior")),
                 resolution_rule=resolution_rule,
                 domain_tag=domain_tag,
@@ -1727,7 +1785,7 @@ class AmbientForecasterTicker:
         return cl
 
     def _detect_echo(self, cluster: TopicCluster, item: BroadcastItem, parsed: ParsedClaim) -> Tuple[bool, str]:
-        for ev in reversed(cluster.evidence):
+        for ev in reversed(cluster.evidence[-100:]):
             seq = _seq_ratio(item.text, ev.text)
             cos = _cosine_counter(parsed.tokens, ev.tokens)
             if seq >= 0.78 or cos >= 0.84:
@@ -1758,7 +1816,18 @@ class AmbientForecasterTicker:
         return _clamp(raw_acc, 0.0, 1.0)
 
     def _compute_confidence(self, cluster: TopicCluster, salience: float) -> Tuple[float, str]:
-        origins = [ev for ev in cluster.evidence if not ev.is_echo and ev.evidential_weight >= 0.15]
+        # One origin per channel (best evidence wins): repetition from
+        # the same channel must not inflate confidence or earn the
+        # CORROBORATED tag -- salience is not corroboration, in the
+        # confidence formula too, not only in the alert gate.
+        best_by_channel: Dict[str, StoredEvidence] = {}
+        for ev in cluster.evidence:
+            if ev.is_echo or ev.evidential_weight < 0.15:
+                continue
+            prev = best_by_channel.get(ev.channel)
+            if prev is None or ev.evidential_weight > prev.evidential_weight:
+                best_by_channel[ev.channel] = ev
+        origins = list(best_by_channel.values())
         n_orig = len(origins)
         if n_orig > 0:
             mean_q = sum(
@@ -1807,7 +1876,23 @@ class AmbientForecasterTicker:
         ticker_line = f"[{prov_tag} · Ψ={power_level:.2f}{prob_part}] {body_text}"
         return ticker_line, body_text
 
-    def ingest(self, item: BroadcastItem, warmup_mode: bool = False) -> EvaluationResult:
+    def ingest(
+        self,
+        item: BroadcastItem,
+        warmup_mode: bool = False,
+        now: Optional[datetime] = None,
+    ) -> EvaluationResult:
+        # Evaluation time is wall-clock now, not the item's publication
+        # time: a 3-day-old feed item first seen today must not look
+        # like a fresh surge (salience/accumulation windows are about
+        # "how loud is it now"). Warmup replays history at its own
+        # timestamps to reconstruct state without alerting.
+        if warmup_mode:
+            eval_now = item.timestamp
+        elif now is not None:
+            eval_now = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        else:
+            eval_now = datetime.now(timezone.utc)
         parsed = self.claim_parser(item.text)
         with self._state_lock:
             cluster = self._match_or_create_cluster(item, parsed)
@@ -1861,9 +1946,21 @@ class AmbientForecasterTicker:
                 tokens=parsed.tokens,
             )
             cluster.evidence.append(stored)
+            # Bounded retention (see caps above): drop evidence older
+            # than the retention window relative to eval time, and cap
+            # the list. Forecast history and recent alerts likewise.
+            cutoff = eval_now - timedelta(days=EVIDENCE_RETENTION_DAYS)
+            if len(cluster.evidence) > MAX_EVIDENCE_PER_CLUSTER or (
+                cluster.evidence and cluster.evidence[0].timestamp < cutoff
+            ):
+                cluster.evidence = [
+                    ev for ev in cluster.evidence if ev.timestamp >= cutoff
+                ][-MAX_EVIDENCE_PER_CLUSTER:]
+            if fc is not None and len(fc.history) > MAX_FORECAST_HISTORY:
+                del fc.history[: len(fc.history) - MAX_FORECAST_HISTORY]
 
-            salience = self._compute_salience(cluster, item.timestamp)
-            accumulation = self._compute_accumulation(cluster, item.timestamp, posterior_prob)
+            salience = self._compute_salience(cluster, eval_now)
+            accumulation = self._compute_accumulation(cluster, eval_now, posterior_prob)
             confidence, prov_tag = self._compute_confidence(cluster, salience)
 
             interest_score = self.interest_profile.score_text(item.text)
@@ -1887,7 +1984,7 @@ class AmbientForecasterTicker:
 
             in_cooldown = False
             if cluster.last_alert_at is not None:
-                elapsed = (item.timestamp - cluster.last_alert_at).total_seconds()
+                elapsed = (eval_now - cluster.last_alert_at).total_seconds()
                 if elapsed < self.cooldown_sec:
                     in_cooldown = True
 
@@ -1905,14 +2002,17 @@ class AmbientForecasterTicker:
 
             # Future-dated items (beyond clock-skew tolerance) are stored
             # but never alert; their salience windows would be fiction.
-            future_dated = item.timestamp > datetime.now(timezone.utc) + timedelta(minutes=5)
+            future_dated = item.timestamp > eval_now + timedelta(minutes=5)
             if future_dated and not warmup_mode:
                 triggers.append("future_dated")
+            stale_dated = (eval_now - item.timestamp).total_seconds() > STALE_ALERT_HOURS * 3600
+            if stale_dated and not warmup_mode:
+                triggers.append("stale_item")
 
             override_cooldown = (
                 "rapid_broadcast_surge" in triggers or "unexpected_development" in triggers
             )
-            meets_threshold = corroborated and not future_dated and (
+            meets_threshold = corroborated and not future_dated and not stale_dated and (
                 power_level >= self.power_alert_threshold
                 or "rapid_broadcast_surge" in triggers
                 or "unexpected_development" in triggers
@@ -1950,7 +2050,7 @@ class AmbientForecasterTicker:
 
             if (not warmup_mode) and meets_threshold and (not in_cooldown or override_cooldown):
                 if not self.shadow_mode:
-                    cluster.last_alert_at = item.timestamp
+                    cluster.last_alert_at = eval_now
                     ticker_line, synthesized_headline = self._build_headline(
                         cluster=cluster,
                         res=res,
@@ -1963,6 +2063,7 @@ class AmbientForecasterTicker:
                     res.ticker_line = ticker_line
                     res.synthesized_headline = synthesized_headline
                     self.recent_alerts.append(ticker_line)
+                    del self.recent_alerts[:-MAX_RECENT_ALERTS]
 
             cluster.last_power_level = power_level
             cluster.last_unexpectedness = unexpectedness

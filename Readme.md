@@ -9,7 +9,7 @@ Rather than ranking observations by engagement or conflating repetition with evi
 ## Key Capabilities
 
 - **Multi-Stream Acquisition & Auto-Discovery:** Polls configured RSS/Atom feeds, web/teletext/radio URLs, and RF/SDR callbacks or endpoints across route modes (`auto`, `rf_and_web`, `web_only`, `rf_only`), with automatic network/RF probing, background web/RSS crawling (`scrape_web_for_news_sources`), and domain/URL approval or blocklists persisted in JSON.
-- **Corroboration Gate:** Alerts require at least `min_origins_for_alert = 2` independent origin *channels* (non-echo, meaningful evidential weight). A single source — however loud, however often echoed — never alerts on its own; future-dated items are stored but never alert.
+- **Corroboration Gate:** Alerts require at least `min_origins_for_alert = 2` independent origin *channels* (non-echo, meaningful evidential weight). A single source — however loud, however often echoed — never alerts on its own; future-dated items are stored but never alert, and neither do stale ones (published >24h before evaluation): salience/accumulation windows are computed at wall-clock evaluation time, not at publication time, so old feed items first seen today do not look like a fresh surge. Confidence counts one origin per channel (best evidence), so repetition from a single channel cannot inflate it or earn the `CORROBORATED` tag.
 - **Hardened Fetching:** Only public http(s) URLs are fetched (no loopback/private/link-local targets, no embedded credentials, redirect targets re-validated), responses are capped at 2 MiB, feeds are fetched in parallel with exponential backoff on failure, and discovery queries are rate-limited.
 - **Duplicate & Echo Suppression:** Detects redundant or echoed reports via lexical sequence similarity (`>= 0.78`) and token cosine similarity (`>= 0.84`), discounting echo evidential weight (`0.25x`) while preserving visibility in channel-spread metrics.
 - **Fermi Decomposition & Log-Odds Bayesian Updating:** Synthesizes initial forecast probabilities across weighted conditional Fermi drivers and optional reference-class base rates in log-odds space (`ForecastQuestion.compute_fermi_prior`), applying sequential log-odds updates with `step_gain = 0.80` and archiving probability snapshots.
@@ -79,7 +79,7 @@ copied into the build tree by the `syncEngine` Gradle task — no fork)
 via [Chaquopy](https://chaquo.com/chaquopy/), with a WebView UI:
 feed polling (BBC/NYT/Al Jazeera defaults), topic clusters ranked by
 Power Level Ψ, marquee alerts gated on ≥2 independent channels,
-manual claim ingestion, and the source list.
+manual claim ingestion, and the source list. Opening the app starts polling automatically (then every 60s; the button is only a manual refresh), and per-feed fetch failures are shown as explicit errors instead of silent empty standby.
 
 ### Build
 
@@ -207,7 +207,7 @@ $$A(k, t) = \operatorname{clip}\!\left(\mathcal{O}_k(p) \left[1 - \exp\!\left(-\
 
 ### 5.4 Corroboration Confidence ($C$) & Provenance Classification
 
-Let $\mathcal{I}_k \subseteq \mathcal{E}_k$ denote non-echo origin items (`not ev.is_echo`) with $W_j \ge 0.15$, and let $\bar{q}_k$ be the mean of $\operatorname{clamp}(w^{\text{src}}_j, 0.05, 0.95) \cdot \operatorname{clamp}(\tau_j, 0.0, 1.0)$ over $j \in \mathcal{I}_k$ (or `0.25` if $\mathcal{I}_k$ is empty). Confidence is:
+Let $\mathcal{I}_k \subseteq \mathcal{E}_k$ denote the best non-echo origin item per channel (`not ev.is_echo`, one per channel) with $W_j \ge 0.15$, and let $\bar{q}_k$ be the mean of $\operatorname{clamp}(w^{\text{src}}_j, 0.05, 0.95) \cdot \operatorname{clamp}(\tau_j, 0.0, 1.0)$ over $j \in \mathcal{I}_k$ (or `0.25` if $\mathcal{I}_k$ is empty). Confidence is:
 
 $$C(k, t) = \operatorname{clip}\!\left(\big(1 - e^{-|\mathcal{I}_k|/1.4}\big)\big(0.50 + 0.50\,\bar{q}_k\big),\; 0.0,\; 1.0\right)$$
 
@@ -241,7 +241,7 @@ Three trigger conditions are checked at each ingestion:
 * `unexpected_development`: $U_i\,C(k, t_i) \ge 0.14$
 * `sustained_accumulation`: $A(k, t_i)\,C(k, t_i) \ge 0.20$
 
-A cooldown window of `cooldown_sec = 60.0s` since `cluster.last_alert_at` suppresses repeated alerts unless `rapid_broadcast_surge` or `unexpected_development` is triggered. Two hard gates apply before any of this: at least `min_origins_for_alert` (default `2`) independent origin channels must support the cluster, and the item must not be future-dated beyond clock-skew tolerance. Outside cooldown (or when overridden), an alert is emitted when $\Psi_i \ge \theta_{\Psi}$ (`0.20` default), `rapid_broadcast_surge` is triggered, or `unexpected_development` is triggered—provided `shadow_mode` is `False`. Emitted alerts format as:
+A cooldown window of `cooldown_sec = 60.0s` since `cluster.last_alert_at` suppresses repeated alerts unless `rapid_broadcast_surge` or `unexpected_development` is triggered. Two hard gates apply before any of this: at least `min_origins_for_alert` (default `2`) independent origin channels must support the cluster, the item must not be future-dated beyond clock-skew tolerance, and it must not be stale (>24h old at evaluation time). Outside cooldown (or when overridden), an alert is emitted when $\Psi_i \ge \theta_{\Psi}$ (`0.20` default), `rapid_broadcast_surge` is triggered, or `unexpected_development` is triggered—provided `shadow_mode` is `False`. Emitted alerts format as:
 
 `[{provenance_tag} · Ψ={power_level:.2f} P={posterior_prob:.0%}] {excerpt}`
 
@@ -277,3 +277,34 @@ python -m unittest discover -s tests
 * **Structured Claim Extraction:** Replace keyword/regex heuristics in `default_claim_parser` with typed schema extraction (e.g., BAML or structured LLM outputs) or specialized domain lexicons.
 * **Dense Semantic Representation:** Augment token cosine similarity and `SequenceMatcher` ratios in `_match_or_create_cluster` and `_detect_echo` with dense embeddings for stronger paraphrase and cross-lingual matching.
 * **Empirical Calibration:** Tune source weights, Fermi priors/base rates, decay constants, and alert thresholds $(\theta_{\Psi}, \theta_S)$ using logged SQLite evaluations and resolved Brier scores.
+
+---
+
+## Changelog
+
+### 0.4.0 (2026-12-26) — audit & optimization
+
+- **Stale-item gate:** evaluation uses wall-clock time; items published
+  >24h earlier are stored and scored but never alert (`stale_item`).
+  Previously salience was computed at publication time, so a 3-day-old
+  story alerted as a fresh surge on first poll.
+- **Confidence per channel:** corroboration confidence counts one origin
+  per channel; same-channel repetition no longer inflates confidence or
+  earns `CORROBORATED` (the alert gate already behaved this way).
+- **No burst loss:** the seen-filter runs before the per-feed fresh cap
+  (25/poll); items over the cap stay unseen and arrive on the next poll
+  instead of being silently dropped below a top-6 slice.
+- **Bounded long-running state:** evidence per cluster (300, 7-day
+  retention), forecast history (500), recent alerts (100), HTTP cache
+  (64 entries), parsed feed items (100), discovery candidates examined
+  (60) are capped, so ingest cost stays flat over weeks.
+- **Honest feed errors:** per-feed fetch failures are recorded
+  (`SourceConnector.last_errors`) and shown in the Android UI instead of
+  silent empty standby.
+- **Android autostart:** opening the app polls immediately and every
+  60s; mobile origin counting now matches the engine alert gate.
+- **Robust config parsing:** registry string `"false"` parses as False
+  (not Python-truthy), NaN/bad metadata values are tolerated, and
+  domain inference uses word boundaries ("important report on soil" is
+  no longer maritime).
+- Tests: 38 headless tests (`python -m unittest discover -s tests`).

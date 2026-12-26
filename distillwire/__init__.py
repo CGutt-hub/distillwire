@@ -13,4 +13,4 @@ from .engine import (  # noqa: F401
     TopicCluster,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

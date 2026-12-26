@@ -45,7 +45,9 @@ def init(files_dir):
 
 
 def _cluster_dict(cluster):
-    origins = sorted({ev.channel for ev in cluster.evidence if not ev.is_echo})
+    # Same origin definition as the engine alert gate: non-echo,
+    # meaningful evidential weight, one per channel.
+    origins = sorted({ev.channel for ev in cluster.evidence if not ev.is_echo and ev.evidential_weight >= 0.15})
     echoes = sum(1 for ev in cluster.evidence if ev.is_echo)
     latest = sorted(cluster.evidence, key=lambda e: e.timestamp, reverse=True)[:3]
     forecast = cluster.forecast
@@ -59,7 +61,7 @@ def _cluster_dict(cluster):
         "echoes": echoes,
         "origins": origins,
         "origin_count": len(origins),
-        "alert_ready": len(origins) >= 2,
+        "alert_ready": len(origins) >= _engine.min_origins_for_alert,
         "keywords": sorted(cluster.keywords)[:8],
         "probability": round(forecast.current_probability, 3) if forecast else None,
         "question": forecast.question_text if forecast else "",
@@ -73,11 +75,14 @@ def _cluster_dict(cluster):
 def state():
     if _engine is None:
         return json.dumps({"ready": False})
-    clusters = sorted(
-        _engine.clusters.values(),
-        key=lambda c: c.last_power_level,
-        reverse=True,
-    )[:30]
+    with _engine._state_lock:  # poll thread mutates clusters concurrently
+        clusters = sorted(
+            _engine.clusters.values(),
+            key=lambda c: c.last_power_level,
+            reverse=True,
+        )[:30]
+        cluster_dicts = [_cluster_dict(c) for c in clusters]
+        alerts = list(_engine.recent_alerts[-20:])
     return json.dumps(
         {
             "ready": True,
@@ -85,9 +90,10 @@ def state():
             "threshold": _engine.power_alert_threshold,
             "min_origins": _engine.min_origins_for_alert,
             "sources": list(_engine.source_config.rss_feed_urls),
-            "alerts": list(_engine.recent_alerts[-20:]),
-            "clusters": [_cluster_dict(c) for c in clusters],
+            "alerts": alerts,
+            "clusters": cluster_dicts,
             "last_poll": _last_poll,
+            "feed_errors": dict(_engine.source_connector.last_errors),
         }
     )
 

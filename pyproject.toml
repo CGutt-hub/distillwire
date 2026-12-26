@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "distillwire"
-version = "0.3.0"
+version = "0.4.0"
 description = "Ambient News Ticker — Forecast & Salience Monitor (salience is not corroboration)"
 readme = "Readme.md"
 requires-python = ">=3.9"

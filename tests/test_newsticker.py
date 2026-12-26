@@ -416,3 +416,93 @@ class RegistryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OptimizationRegressionTests(unittest.TestCase):
+    """2026-12-26 audit regressions: stale alerts, confidence inflation,
+    burst loss, strict booleans, substring domains, bounded state."""
+
+    def test_stale_items_do_not_alert(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = make_engine(d)
+            old = NOW - timedelta(days=3)
+            eng.ingest(item("1", "bbc", STRONG_1, ts=old), now=NOW)
+            res = eng.ingest(item("2", "nyt", STRONG_2, ts=old), now=NOW)
+            self.assertFalse(res.alerted)
+            self.assertIn("stale_item", res.trigger_reasons)
+            self.assertEqual(res.salience, 0.0)
+
+    def test_same_channel_does_not_inflate_confidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = make_engine(d)
+            first = eng.ingest(item("1", "bbc", STRONG_1))
+            res = first
+            for i, txt in enumerate(
+                [
+                    "Port blockade crisis vessel traffic suspended strait",
+                    "Blockade at port escalates shipping emergency continues",
+                ],
+                start=2,
+            ):
+                res = eng.ingest(item(str(i), "bbc", txt, ts=NOW + timedelta(minutes=i)))
+            self.assertAlmostEqual(res.confidence, first.confidence, places=6)
+            self.assertNotEqual(res.provenance_tag, "CORROBORATED")
+            self.assertFalse(res.alerted)
+
+    def test_poll_burst_not_lost(self):
+        entries = "".join(
+            f"<item><title>Story {i} port shipping</title><guid>g{i}</guid></item>"
+            for i in range(40)
+        )
+        xml = f"<rss><channel>{entries}</channel></rss>"
+        cfg = DataSourceConfig(
+            rss_feed_urls=["https://example.com/feed.xml"],
+            http_fetcher=lambda u, t: xml,
+        )
+        conn = SourceConnector(cfg)
+        first, _ = conn.poll(now=NOW)
+        second, _ = conn.poll(now=NOW)
+        self.assertEqual(len(first), N.MAX_FRESH_PER_FEED)
+        self.assertEqual(len(first) + len(second), 40)  # nothing lost
+
+    def test_string_false_is_false(self):
+        self.assertFalse(DataSourceConfig.from_dict({"enable_radio": "false"}).enable_radio)
+        self.assertFalse(
+            SourceRegistryState.from_dict({"auto_crawl_enabled": "false"}).auto_crawl_enabled
+        )
+        self.assertTrue(DataSourceConfig.from_dict({"enable_radio": "true"}).enable_radio)
+
+    def test_domain_word_boundaries(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = make_engine(d)
+            self.assertEqual(
+                eng._infer_domain_and_regime("Important report on soil quality")[0],
+                "general",
+            )
+            self.assertEqual(
+                eng._infer_domain_and_regime("Port blockade halts shipping")[0],
+                "maritime",
+            )
+
+    def test_evidence_and_history_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = make_engine(d)
+            for i in range(N.MAX_EVIDENCE_PER_CLUSTER + 50):
+                eng.ingest(
+                    item(str(i), f"ch{i % 5}", f"Port blockade shipping variant {i % 37} strait",
+                         ts=NOW + timedelta(seconds=i)),
+                    now=NOW + timedelta(seconds=i),
+                )
+            for cl in eng.clusters.values():
+                self.assertLessEqual(len(cl.evidence), N.MAX_EVIDENCE_PER_CLUSTER)
+                if cl.forecast:
+                    self.assertLessEqual(len(cl.forecast.history), N.MAX_FORECAST_HISTORY)
+
+    def test_bad_metadata_and_nan_tolerated(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = make_engine(d)
+            it = item("1", "bbc", STRONG_1)
+            it.metadata = {"impact_score": "bad", "horizon_hours": float("nan"),
+                           "base_rate": "x", "base_rate_weight": None}
+            res = eng.ingest(it)  # must not raise
+            self.assertGreaterEqual(res.power_level, 0.0)
