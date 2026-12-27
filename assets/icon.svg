@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="distillwire">
+  <title>distillwire — signal wire distilled to a drop, pointed arch</title>
+  <rect width="512" height="512" fill="#0a0a0c"/>
+  <path d="M256 24 C340 90 448 150 448 262 L448 488 L64 488 L64 262 C64 150 172 90 256 24 Z" fill="#0a0a0c" stroke="#c9a227" stroke-width="8"/>
+  <path d="M256 58 C324 112 414 164 414 262 L414 454 L98 454 L98 262 C98 164 188 112 256 58 Z" fill="none" stroke="#2b2b31" stroke-width="5"/>
+  <g stroke="#2b2b31" stroke-width="6">
+    <line x1="150" y1="168" x2="362" y2="168"/>
+    <line x1="150" y1="238" x2="362" y2="238"/>
+    <line x1="150" y1="308" x2="362" y2="308"/>
+  </g>
+  <line x1="256" y1="104" x2="256" y2="336" stroke="#c7c9d1" stroke-width="8"/>
+  <circle cx="256" cy="168" r="18" fill="#b87333"/>
+  <circle cx="256" cy="238" r="18" fill="#c9a227"/>
+  <circle cx="256" cy="308" r="18" fill="#c7c9d1"/>
+  <path d="M256 348 C256 348 214 402 214 424 A42 42 0 0 0 298 424 C298 402 256 348 256 348 Z" fill="#c9a227"/>
+</svg>
