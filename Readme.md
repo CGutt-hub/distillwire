@@ -1,7 +1,5 @@
 # Ambient News Ticker — Forecast & Salience Monitor
 
-<img src="assets/icon.svg" alt="icon" width="96" height="96">
-
 An ambient signal-monitoring and probabilistic forecasting application built with Python and PyQt5. It ingests headlines and claims from RSS/Atom feeds, web/index discovery, and optional RF/SDR/teletext routes, partitions observations into dynamic topic clusters, updates event probabilities over time, and surfaces high-signal alerts on a scrolling marquee ticker.
 
 Rather than ranking observations by engagement or conflating repetition with evidential support, the system maintains a Fermi-decomposed probabilistic forecast per cluster and decouples **cross-channel salience** from **independent corroboration confidence**, emitting excerpt-grounded alerts only when multi-signal **Power Level** or surge criteria are satisfied.
@@ -282,30 +280,6 @@ python -m unittest discover -s tests
 
 ---
 
-## Design
-
-Matte-black gothic theme (Dark Souls-inspired, modernised yellow-grey):
-pointed-arch motif, serif display headings (Georgia, with serif fallback),
-small corner radii (2-6 px). Shared design tokens:
-
-| Token | Value | Role |
-| --- | --- | --- |
-| `--bg` | `#0a0a0c` | page / app background |
-| `--surface` | `#16161a` | panels, cards, inputs inset on surface |
-| `--border` | `#2b2b31` | borders, raised / hover surfaces |
-| `--text` | `#e9e3d3` | primary text |
-| `--muted` | `#a39c8c` | secondary text |
-| `--gold` | `#c9a227` | primary accent |
-| `--copper` | `#b87333` | secondary accent / hover |
-| `--silver` | `#c7c9d1` | tertiary accent / highlighted values |
-
-Functional status colours (verdict red/yellow/green, trust badges) are
-kept distinct from the decorative palette so their meaning stays intact.
-The icon source is `assets/icon.svg` (matte black / gold, pointed arch);
-binary icons (PNG/ICO, APK launcher mipmaps) are regenerated from it at
-build time and are not committed via snapshot push, so a desktop/APK
-icon rebuild is still required to ship the new icon in binaries.
-
 ## Changelog
 
 ### 0.4.0 (2026-12-26) — audit & optimization
@@ -334,3 +308,23 @@ icon rebuild is still required to ship the new icon in binaries.
   domain inference uses word boundaries ("important report on soil" is
   no longer maritime).
 - Tests: 38 headless tests (`python -m unittest discover -s tests`).
+
+## Design
+
+![distillwire icon](assets/icon.svg)
+
+Professional yellow-grey design (shared across Cagatay's tools):
+matte grey surfaces, yellow accent, sans-serif UI type, rounded corners.
+
+| Token | Value | Role |
+|---|---|---|
+| `--bg` | `#0f0f0f` | page / app background |
+| `--surface` | `#161616` | panels, cards |
+| `--surface-2` | `#1c1c1c` | raised surfaces |
+| `--border` | `#2a2a2a` | hairlines |
+| `--text` | `#e8e8e8` | primary text |
+| `--muted` | `#a0a0a0` | secondary text |
+| `--accent` | `#c9a227` | yellow accent |
+
+Exceptions: vagalBrake keeps its gothic design; surveyWorkbench colours
+are unchanged.

@@ -66,29 +66,23 @@ ROUTE_MODES = ["auto", "rf_and_web", "web_only", "rf_only"]
 
 
 PRO_DARK_STYLESHEET = """
-/* Matte-black gothic tokens: bg #0a0a0c, surface #16161a, border #2b2b31,
-   text #e9e3d3, muted #a39c8c, gold #c9a227, copper #b87333, silver #c7c9d1.
-   Georgia serif display for group titles, radius 2-6px, pointed-arch motif
-   in the icon (assets/icon.svg). Data/ticker text stays monospace. */
 QWidget {
-    background-color: #0a0a0c;
-    color: #e9e3d3;
+    background-color: #0f0f0f;
+    color: #e8e8e8;
     font-family: 'JetBrains Mono', 'Fira Code', 'SF Mono', 'Cascadia Code', 'Consolas', monospace;
     font-size: 10pt;
     selection-background-color: #c9a227;
-    selection-color: #0a0a0c;
+    selection-color: #0f0f0f;
 }
 
 QMainWindow, QDialog {
-    background-color: #0a0a0c;
+    background-color: #0f0f0f;
 }
 
 QGroupBox {
-    background-color: #16161a;
-    border: 1px solid #2b2b31;
-    border-top: 2px solid #b87333;
-    font-family: Georgia, 'Times New Roman', serif;
-    border-radius: 6px;
+    background-color: #161616;
+    border: 1px solid #2a2a2a;
+    border-radius: 8px;
     margin-top: 12px;
     padding: 12px 8px 8px 8px;
     font-weight: 600;
@@ -101,26 +95,26 @@ QGroupBox::title {
     left: 12px;
     padding: 0 6px;
     color: #c9a227;
-    background-color: #16161a;
+    background-color: #161616;
 }
 
 QLabel {
     background-color: transparent;
-    color: #a39c8c;
+    color: #a0a0a0;
 }
 
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit {
-    background-color: #0a0a0c;
-    color: #e9e3d3;
-    border: 1px solid #2b2b31;
+    background-color: #1c1c1c;
+    color: #e8e8e8;
+    border: 1px solid #2a2a2a;
     border-radius: 6px;
     padding: 5px 8px;
 }
 
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdit:focus {
     border: 1px solid #c9a227;
-    background-color: #2b2b31;
-    color: #e9e3d3;
+    background-color: #242424;
+    color: #e8e8e8;
 }
 
 QComboBox::drop-down {
@@ -129,43 +123,43 @@ QComboBox::drop-down {
 }
 
 QComboBox QAbstractItemView {
-    background-color: #16161a;
-    color: #e9e3d3;
-    border: 1px solid #2b2b31;
+    background-color: #161616;
+    color: #e8e8e8;
+    border: 1px solid #2a2a2a;
     selection-background-color: #c9a227;
-    selection-color: #0a0a0c;
+    selection-color: #0f0f0f;
 }
 
 QPushButton {
-    background-color: #0a0a0c;
-    color: #e9e3d3;
-    border: 1px solid #2b2b31;
+    background-color: #1c1c1c;
+    color: #e8e8e8;
+    border: 1px solid #2a2a2a;
     border-radius: 6px;
     padding: 6px 12px;
     font-weight: 600;
 }
 
 QPushButton:hover {
-    background-color: #2b2b31;
+    background-color: #242424;
     border: 1px solid #c9a227;
-    color: #b87333;
+    color: #ddb52f;
 }
 
 QPushButton:pressed {
     background-color: #c9a227;
-    border: 1px solid #b87333;
-    color: #0a0a0c;
+    border: 1px solid #ddb52f;
+    color: #0f0f0f;
 }
 
 QPushButton:disabled {
-    background-color: #16161a;
-    color: #a39c8c;
-    border: 1px solid #2b2b31;
+    background-color: #161616;
+    color: #6a6a6a;
+    border: 1px solid #1f1f1f;
 }
 
 QCheckBox {
     spacing: 6px;
-    color: #e9e3d3;
+    color: #e8e8e8;
     background-color: transparent;
 }
 
@@ -173,21 +167,21 @@ QCheckBox::indicator {
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    border: 1px solid #2b2b31;
-    background-color: #0a0a0c;
+    border: 1px solid #2a2a2a;
+    background-color: #1c1c1c;
 }
 
 QCheckBox::indicator:checked {
     background-color: #c9a227;
-    border: 1px solid #b87333;
+    border: 1px solid #ddb52f;
 }
 
 QTableWidget {
-    background-color: #16161a;
-    alternate-background-color: #0a0a0c;
-    color: #e9e3d3;
-    gridline-color: #2b2b31;
-    border: 1px solid #2b2b31;
+    background-color: #161616;
+    alternate-background-color: #1c1c1c;
+    color: #e8e8e8;
+    gridline-color: #1f1f1f;
+    border: 1px solid #2a2a2a;
     border-radius: 6px;
 }
 
@@ -196,22 +190,22 @@ QTableWidget::item {
 }
 
 QTableWidget::item:selected {
-    background-color: #2b2b31;
-    color: #b87333;
+    background-color: #242424;
+    color: #ddb52f;
 }
 
 QHeaderView::section {
-    background-color: #0a0a0c;
+    background-color: #1c1c1c;
     color: #c9a227;
     font-weight: 600;
     padding: 6px;
     border: none;
-    border-right: 1px solid #2b2b31;
-    border-bottom: 1px solid #2b2b31;
+    border-right: 1px solid #2a2a2a;
+    border-bottom: 1px solid #2a2a2a;
 }
 
 QSplitter::handle {
-    background-color: #2b2b31;
+    background-color: #1f1f1f;
     height: 4px;
     width: 4px;
     border-radius: 2px;
@@ -222,15 +216,15 @@ QSplitter::handle:hover {
 }
 
 QTabWidget::pane {
-    border: 1px solid #2b2b31;
-    border-radius: 6px;
-    background-color: #16161a;
+    border: 1px solid #2a2a2a;
+    border-radius: 8px;
+    background-color: #161616;
 }
 
 QTabBar::tab {
-    background-color: #0a0a0c;
-    color: #a39c8c;
-    border: 1px solid #2b2b31;
+    background-color: #1c1c1c;
+    color: #a0a0a0;
+    border: 1px solid #2a2a2a;
     border-bottom: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
@@ -239,7 +233,7 @@ QTabBar::tab {
 }
 
 QTabBar::tab:selected {
-    background-color: #2b2b31;
+    background-color: #242424;
     color: #c9a227;
     font-weight: 600;
     border-color: #c9a227;
@@ -519,14 +513,14 @@ class TickerMarqueeWidget(QWidget):
         has_surge = any(e.is_surge for e in self._queue)
 
         grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        grad.setColorAt(0.0, QColor("#16161a"))
-        grad.setColorAt(0.5, QColor("#0a0a0c"))
-        grad.setColorAt(1.0, QColor("#16161a"))
+        grad.setColorAt(0.0, QColor("#161616"))
+        grad.setColorAt(0.5, QColor("#1c1c1c"))
+        grad.setColorAt(1.0, QColor("#161616"))
 
         if self._paused:
-            border_color = QColor("#a39c8c")
+            border_color = QColor("#a0a0a0")
         elif self._queue and has_surge:
-            border_color = QColor("#b87333")
+            border_color = QColor("#ddb52f")
         else:
             border_color = QColor("#c9a227")
 
@@ -559,11 +553,11 @@ class TickerMarqueeWidget(QWidget):
         start_x = stream_clip.left() - self._scroll_offset
 
         if not self._queue:
-            text_color = QColor("#a39c8c")
+            text_color = QColor("#6a6a6a")
         elif has_surge:
-            text_color = QColor("#b87333")
+            text_color = QColor("#ddb52f")
         else:
-            text_color = QColor("#c7c9d1")
+            text_color = QColor("#e6b450")
 
         painter.setPen(text_color)
 
@@ -575,13 +569,13 @@ class TickerMarqueeWidget(QWidget):
         painter.restore()
 
         if self._paused:
-            painter.setBrush(QColor("#2b2b31"))
-            painter.setPen(QPen(QColor("#a39c8c"), 1.0))
+            painter.setBrush(QColor("#242424"))
+            painter.setPen(QPen(QColor("#a0a0a0"), 1.0))
         elif self._queue and has_surge:
-            painter.setBrush(QColor("#2b2b31"))
-            painter.setPen(QPen(QColor("#b87333"), 1.0))
+            painter.setBrush(QColor("#242424"))
+            painter.setPen(QPen(QColor("#ddb52f"), 1.0))
         else:
-            painter.setBrush(QColor("#0a0a0c"))
+            painter.setBrush(QColor("#1c1c1c"))
             painter.setPen(QPen(QColor("#c9a227"), 1.0))
 
         painter.drawRoundedRect(badge_rect, 4.0, 4.0)
@@ -947,9 +941,9 @@ class DataSourceDialog(QDialog):
                 cell = QTableWidgetItem(val)
                 _make_read_only(cell)
                 if c.status == "approved":
-                    cell.setForeground(QColor("#c7c9d1"))
+                    cell.setForeground(QColor("#e6b450"))
                 elif c.status == "rejected":
-                    cell.setForeground(QColor("#a39c8c"))
+                    cell.setForeground(QColor("#6a6a6a"))
                 self.cand_table.setItem(r, col, cell)
 
         pending_cnt = sum(1 for c in cands if c.status == "pending")
@@ -1107,7 +1101,7 @@ class FermiForecastDialog(QDialog):
         summary_layout = QVBoxLayout(summary_box)
         self.summary_label = QLabel(build_cluster_short_summary(self.engine, self.cluster))
         self.summary_label.setWordWrap(True)
-        self.summary_label.setStyleSheet("color: #c7c9d1; font-weight: 600;")
+        self.summary_label.setStyleSheet("color: #e6b450; font-weight: 600;")
         summary_layout.addWidget(self.summary_label)
 
         with self.engine._state_lock:
@@ -1608,8 +1602,8 @@ class AmbientTickerWindow(QMainWindow):
 
         self.poll_now_btn = QPushButton("poll now")
         self.poll_now_btn.setStyleSheet(
-            "QPushButton { background-color: #2b2b31; color: #b87333; border: 1px solid #c9a227; }"
-            "QPushButton:hover { background-color: #c9a227; color: #0a0a0c; }"
+            "QPushButton { background-color: #242424; color: #ddb52f; border: 1px solid #c9a227; }"
+            "QPushButton:hover { background-color: #c9a227; color: #0f0f0f; }"
         )
         self.poll_now_btn.clicked.connect(self._poll_sources_now)
         ctrl_layout.addWidget(self.poll_now_btn)
@@ -1631,11 +1625,11 @@ class AmbientTickerWindow(QMainWindow):
         ctrl_layout.addWidget(self.pause_btn)
 
         self.route_label = QLabel(self._format_route_status(self.engine.source_connector.last_active_route))
-        self.route_label.setStyleSheet("color: #c7c9d1; font-weight: 600;")
+        self.route_label.setStyleSheet("color: #e6b450; font-weight: 600;")
         ctrl_layout.addWidget(self.route_label)
 
         self.brier_summary_label = QLabel("mean brier: n/a")
-        self.brier_summary_label.setStyleSheet("color: #a39c8c; font-weight: 600;")
+        self.brier_summary_label.setStyleSheet("color: #a0a0a0; font-weight: 600;")
         ctrl_layout.addWidget(self.brier_summary_label)
 
         ctrl_layout.addStretch()
@@ -1654,8 +1648,8 @@ class AmbientTickerWindow(QMainWindow):
         self.claim_input.setPlaceholderText("Ingest a broadcast claim into the model...")
         self.inject_btn = QPushButton("ingest claim")
         self.inject_btn.setStyleSheet(
-            "QPushButton { background-color: #c9a227; color: #0a0a0c; border: 1px solid #b87333; }"
-            "QPushButton:hover { background-color: #b87333; color: #0a0a0c; }"
+            "QPushButton { background-color: #c9a227; color: #0f0f0f; border: 1px solid #ddb52f; }"
+            "QPushButton:hover { background-color: #ddb52f; color: #0f0f0f; }"
         )
         self.inject_btn.clicked.connect(self._inject_custom_claim)
 
@@ -1999,20 +1993,20 @@ class AmbientTickerWindow(QMainWindow):
                 cell = QTableWidgetItem(val)
                 _make_read_only(cell)
                 if col == 0:
-                    cell.setForeground(QColor("#e9e3d3"))
+                    cell.setForeground(QColor("#e8e8e8"))
                 elif col == 1:
                     if "SURGING" in val or "CORROBORATED" in val:
-                        cell.setForeground(QColor("#b87333"))
+                        cell.setForeground(QColor("#ddb52f"))
                     elif "DISPUTED" in val:
-                        cell.setForeground(QColor("#a39c8c"))
+                        cell.setForeground(QColor("#a0a0a0"))
                     elif "OBSERVED" in val:
-                        cell.setForeground(QColor("#c7c9d1"))
+                        cell.setForeground(QColor("#e6b450"))
                     else:
-                        cell.setForeground(QColor("#a39c8c"))
+                        cell.setForeground(QColor("#a0a0a0"))
                 elif col == 3 and prob_str != "—":
-                    cell.setForeground(QColor("#c7c9d1"))
+                    cell.setForeground(QColor("#e6b450"))
                 elif col == 9 and pwr >= self.engine.power_alert_threshold:
-                    cell.setForeground(QColor("#b87333"))
+                    cell.setForeground(QColor("#ddb52f"))
                 self.cluster_table.setItem(row, col, cell)
 
     def on_item_evaluated(self, res: EvaluationResult) -> None:
@@ -2043,12 +2037,12 @@ class AmbientTickerWindow(QMainWindow):
             cell = QTableWidgetItem(val)
             _make_read_only(cell)
             if res.alerted:
-                cell.setBackground(QColor("#2b2b31"))
-                cell.setForeground(QColor("#b87333"))
+                cell.setBackground(QColor("#242424"))
+                cell.setForeground(QColor("#ddb52f"))
             elif col == 1 and status_text == "SHADOW":
-                cell.setForeground(QColor("#c7c9d1"))
+                cell.setForeground(QColor("#e6b450"))
             elif res.is_echo:
-                cell.setForeground(QColor("#a39c8c"))
+                cell.setForeground(QColor("#6a6a6a"))
             self.eval_table.setItem(0, col, cell)
 
         if self.eval_table.rowCount() > 250:
